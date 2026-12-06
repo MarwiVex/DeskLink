@@ -32,7 +32,7 @@ void UiWindow::render_tab_audio() {
         changed |= ImGui::SliderFloat("Unfocused Volume Factor", &cfg.audio.ducking_factor, 0.0f, 1.0f, "%.2f");
     }
 
-    ImGui::SeparatorText("Local Capture & Codec");
+    ImGui::SeparatorText("Local Capture, Format & Codec");
     const char* sources[] = {"System Loopback (All Audio)", "Process Loopback (Win10/11 App)", "Microphone"};
     int src_idx = static_cast<int>(cfg.audio.capture_source);
     ImGui::SetNextItemWidth(260.0f);
@@ -67,10 +67,14 @@ void UiWindow::render_tab_audio() {
         changed |= ImGui::Checkbox("Exclude selected app instead of isolate", &cfg.audio.process_loopback_exclude);
     }
 
-    const char* codecs[] = {"PCM16 Lossless (Ethernet)", "Opus Ultra-Low-Latency (Wi-Fi/Mixed)"};
+    const char* codecs[] = {
+        "PCM16 Lossless (Ethernet)",
+        "Opus Ultra-Low-Latency + In-Band FEC (Wi-Fi/Mixed)",
+        "PCM24 Hi-Res Lossless (Ethernet)"
+    };
     int codec_idx = static_cast<int>(cfg.audio.default_codec);
-    ImGui::SetNextItemWidth(260.0f);
-    if (ImGui::Combo("Default Codec", &codec_idx, codecs, 2)) {
+    ImGui::SetNextItemWidth(300.0f);
+    if (ImGui::Combo("Default Codec", &codec_idx, codecs, 3)) {
         cfg.audio.default_codec = static_cast<AudioCodecType>(codec_idx);
         changed = true;
     }
@@ -89,10 +93,48 @@ void UiWindow::render_tab_audio() {
     for (int i = 0; i < 4; ++i) {
         if (frame_vals[i] == cfg.audio.frame_us) frame_idx = i;
     }
-    ImGui::SetNextItemWidth(140.0f);
+    ImGui::SetNextItemWidth(120.0f);
     if (ImGui::Combo("Frame Size", &frame_idx, frame_labels, 4)) {
         cfg.audio.frame_us = frame_vals[frame_idx];
         changed = true;
+    }
+
+    ImGui::SameLine();
+    const char* sr_labels[] = {"48 kHz", "96 kHz"};
+    int sr_idx = (cfg.audio.sample_rate == 96000) ? 1 : 0;
+    ImGui::SetNextItemWidth(110.0f);
+    if (ImGui::Combo("Sample Rate", &sr_idx, sr_labels, 2)) {
+        cfg.audio.sample_rate = (sr_idx == 1) ? 96000 : 48000;
+        changed = true;
+    }
+
+    ImGui::SameLine();
+    const char* bd_labels[] = {"16-bit", "24-bit"};
+    int bd_idx = (cfg.audio.bit_depth == 24) ? 1 : 0;
+    ImGui::SetNextItemWidth(110.0f);
+    if (ImGui::Combo("Bit Depth", &bd_idx, bd_labels, 2)) {
+        cfg.audio.bit_depth = (bd_idx == 1) ? 24 : 16;
+        changed = true;
+    }
+
+    ImGui::SameLine();
+    changed |= ImGui::Checkbox("WASAPI Exclusive (fallback Shared)", &cfg.audio.exclusive_mode);
+
+    ImGui::SeparatorText("VAD / DTX Silence Suppression");
+    changed |= ImGui::Checkbox("Enable VAD / DTX Gate", &cfg.audio.vad_enabled);
+    ImGui::SameLine();
+    changed |= ImGui::Checkbox("Comfort Noise (-85 dBFS)", &cfg.audio.comfort_noise_enabled);
+    if (cfg.audio.vad_enabled) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(140.0f);
+        changed |= ImGui::SliderFloat("Threshold", &cfg.audio.vad_threshold_dbfs, -90.0f, -35.0f, "%.0f dBFS");
+        ImGui::SameLine();
+        int hold_ms = static_cast<int>(cfg.audio.vad_hold_ms);
+        ImGui::SetNextItemWidth(120.0f);
+        if (ImGui::SliderInt("Hold (ms)", &hold_ms, 50, 1000)) {
+            cfg.audio.vad_hold_ms = static_cast<uint32_t>(hold_ms);
+            changed = true;
+        }
     }
 
     // Playback device & Microphone forwarding
@@ -120,7 +162,7 @@ void UiWindow::render_tab_audio() {
     ImGui::SameLine();
     changed |= ImGui::Checkbox("Mic Follows Focus", &cfg.audio.mic_follow_focus);
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Push-to-Talk Only (Ctrl+Alt+M)", &cfg.audio.mic_ptt_only);
+    changed |= ImGui::Checkbox("Push-to-Talk Only", &cfg.audio.mic_ptt_only);
 
     std::string cur_mic_out = "Mix with Main Output (No VB-Cable selected)";
     for (const auto& d : state_.cached_audio_devices) {
@@ -145,14 +187,15 @@ void UiWindow::render_tab_audio() {
     ImGui::SeparatorText("Audio Routing Matrix & Live Mixer");
     if (peers.empty()) {
         ImGui::TextDisabled("No peers discovered yet. Connect a peer to configure per-PC routing and mixer.");
-    } else if (ImGui::BeginTable("AudioMatrix", 7, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+    } else if (ImGui::BeginTable("AudioMatrix", 8, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
         ImGui::TableSetupColumn("Peer");
         ImGui::TableSetupColumn("Send -> Peer");
         ImGui::TableSetupColumn("Recv <- Peer");
         ImGui::TableSetupColumn("Codec");
         ImGui::TableSetupColumn("Gain");
         ImGui::TableSetupColumn("Mute");
-        ImGui::TableSetupColumn("VU / Buffer");
+        ImGui::TableSetupColumn("VU / Jitter");
+        ImGui::TableSetupColumn("E2E Latency / FEC");
         ImGui::TableHeadersRow();
 
         for (const auto& p : peers) {
@@ -172,13 +215,13 @@ void UiWindow::render_tab_audio() {
             ImGui::TableNextColumn();
             int c_idx = static_cast<int>(rc.codec);
             ImGui::SetNextItemWidth(90.0f);
-            if (ImGui::Combo("##codec", &c_idx, "PCM16\0Opus\0")) {
+            if (ImGui::Combo("##codec", &c_idx, "PCM16\0Opus\0PCM24\0")) {
                 rc.codec = static_cast<AudioCodecType>(c_idx);
                 changed = true;
             }
 
             ImGui::TableNextColumn();
-            ImGui::SetNextItemWidth(110.0f);
+            ImGui::SetNextItemWidth(100.0f);
             changed |= ImGui::SliderFloat("##gain", &rc.gain, 0.0f, 2.0f, "%.2fx");
 
             ImGui::TableNextColumn();
@@ -189,7 +232,12 @@ void UiWindow::render_tab_audio() {
             const float vu = std::max(st.vu_left, st.vu_right);
             char ov[48]{};
             std::snprintf(ov, sizeof(ov), "%.1f ms", st.jitter_depth_ms);
-            ImGui::ProgressBar(vu, ImVec2(120.0f, 0.0f), ov);
+            ImGui::ProgressBar(vu, ImVec2(110.0f, 0.0f), ov);
+
+            ImGui::TableNextColumn();
+            ImGui::Text("%.1f ms | FEC %llu",
+                        p.telemetry.audio_e2e_latency_ms,
+                        static_cast<unsigned long long>(p.telemetry.fec_recovered));
 
             ImGui::PopID();
         }

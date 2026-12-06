@@ -5,6 +5,7 @@
 
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace desklink {
@@ -28,10 +29,11 @@ struct EdgeTransitionResult {
 };
 
 /**
- * Free 2D multi-monitor topology engine.
- * Supports arbitrary positioning (top/bottom/left/right/staggered),
- * DPI compensation, dead corners, edge delay/push resistance, wrap-around,
- * cursor lock, and A -> B -> C mesh hops.
+ * Free 2D multi-monitor topology engine:
+ * - Arbitrary positioning + DPI compensation
+ * - Magnetic snapping to neighbor edges/corners
+ * - Active shared-edge calculation (for UI highlights & 2px IDropTarget strips)
+ * - Dead corners, edge delay/push resistance, wrap-around, cursor lock, mesh hops
  */
 class TopologyEngine {
 public:
@@ -43,13 +45,20 @@ public:
     std::vector<PeerLayout> export_layouts() const;
 
     void set_peer_position(const PeerId& id, float canvas_x, float canvas_y);
+
+    // Snaps (raw_x, raw_y) magnetically to nearby peer monitor edges/corners
+    std::pair<float, float> snap_peer_position(const PeerId& id, float raw_x, float raw_y,
+                                               float snap_threshold = 45.0f) const;
+
+    // Returns all touching/adjacent shared edges between distinct peers
+    std::vector<SharedEdgeSegment> active_shared_edges(float gap_tolerance = 64.0f) const;
+
     void set_peer_sensitivity(const PeerId& id, float sensitivity);
     float peer_sensitivity(const PeerId& id) const;
 
     std::vector<CanvasMonitorRect> all_canvas_monitors() const;
     std::optional<PeerLayout> get_peer_layout(const PeerId& id) const;
 
-    // Evaluates whether moving from (os_x, os_y) by (dx, dy) on active_peer crosses to another peer.
     EdgeTransitionResult evaluate_crossing(
         const PeerId& active_peer,
         int32_t os_x,
@@ -62,10 +71,7 @@ public:
 
     void reset_edge_accumulator();
 
-    // Clamp (os_x, os_y) within active_peer's monitor set
     void clamp_to_peer(const PeerId& peer_id, int32_t& os_x, int32_t& os_y) const;
-
-    // Normalize (os_x, os_y) relative to peer's desktop bounds
     void to_normalized(const PeerId& peer_id, int32_t os_x, int32_t os_y, float& norm_x, float& norm_y) const;
 
 private:
@@ -85,7 +91,6 @@ private:
     PeerId local_peer_id_;
     std::vector<PeerLayout> layouts_;
 
-    // Edge resistance tracking
     EdgeDir pending_dir_ = EdgeDir::None;
     uint64_t pending_start_us_ = 0;
     int32_t pending_push_px_ = 0;

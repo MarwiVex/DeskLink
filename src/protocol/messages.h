@@ -30,6 +30,7 @@ enum class MsgType : uint16_t {
     MouseWheel      = 0x0201,
     KeyEvent        = 0x0202,
     LockKeysState   = 0x0203,
+    TouchpadGesture = 0x0204,
     FocusEnter      = 0x0210,
     FocusLeave      = 0x0211,
     SystemAction    = 0x0220,
@@ -62,25 +63,30 @@ struct HandshakeHelloMsg {
     std::array<uint8_t, 6> mac{};
     bool has_mac = false;
     std::vector<uint8_t> ecdh_public_blob;
+    std::vector<uint8_t> identity_public_blob;
     std::vector<MonitorRect> monitors;
 };
 
 struct HandshakeVerifyMsg {
     PeerId peer_id;
+    bool has_pin_proof = true;
     std::array<uint8_t, 32> pin_proof{};
+    std::vector<uint8_t> ecdsa_signature;
 };
 
 struct HandshakeResultMsg {
     bool accepted = false;
+    bool key_mismatch = false;
     std::string reason;
 };
 
 struct MouseMoveAbsMsg {
     uint32_t seq = 0;
-    float norm_x = 0.0f; // 0.0 .. 1.0 across target peer's virtual desktop or monitor
+    float norm_x = 0.0f;
     float norm_y = 0.0f;
     int32_t target_x = 0;
     int32_t target_y = 0;
+    bool has_pixel_coords = false;
     uint64_t timestamp_us = 0;
 };
 
@@ -100,7 +106,7 @@ struct MouseButtonMsg {
 
 struct MouseWheelMsg {
     bool horizontal = false;
-    int32_t delta = 0;
+    int32_t delta = 0; // High-resolution wheel delta (sub-120 supported)
 };
 
 struct KeyEventMsg {
@@ -114,6 +120,10 @@ struct LockKeysStateMsg {
     bool caps_lock = false;
     bool num_lock = false;
     bool scroll_lock = false;
+};
+
+struct TouchpadGestureMsg {
+    TouchpadGestureType gesture = TouchpadGestureType::ThreeFingerUp;
 };
 
 struct FocusEnterMsg {
@@ -133,7 +143,7 @@ struct AudioFrameMsg {
     uint32_t seq = 0;
     uint32_t sample_rate = 48000;
     uint8_t channels = 2;
-    uint16_t frame_samples = 240; // per channel
+    uint16_t frame_samples = 480;
     uint64_t timestamp_us = 0;
     std::vector<uint8_t> payload;
 };
@@ -164,14 +174,15 @@ enum class ClipboardFormatType : uint8_t {
     Html = 2,
     Rtf = 3,
     DibImage = 4,
-    FileDropTrigger = 5
+    FileDropTrigger = 5,
+    PngImage = 6
 };
 
 struct ClipboardPayloadMsg {
     uint64_t hash_prefix = 0;
     ClipboardFormatType format = ClipboardFormatType::TextUtf8;
     std::vector<uint8_t> data;
-    std::vector<std::string> file_names; // used if FileDropTrigger
+    std::vector<std::string> file_names;
 };
 
 struct FileOfferMsg {

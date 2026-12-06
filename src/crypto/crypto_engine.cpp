@@ -21,8 +21,6 @@ namespace desklink {
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
 #endif
 
-// ---- ReplayWindow ----
-
 bool ReplayWindow::check_and_update(uint64_t seq, bool allow_out_of_order) {
     if (!initialized_) {
         initialized_ = true;
@@ -50,11 +48,11 @@ bool ReplayWindow::check_and_update(uint64_t seq, bool allow_out_of_order) {
 
     const uint64_t diff = max_seq_ - seq;
     if (diff >= 64) {
-        return false; // Too old
+        return false;
     }
     const uint64_t bit = 1ULL << diff;
     if ((bitmap_ & bit) != 0) {
-        return false; // Replay
+        return false;
     }
     bitmap_ |= bit;
     return true;
@@ -65,8 +63,6 @@ void ReplayWindow::reset() {
     max_seq_ = 0;
     bitmap_ = 0;
 }
-
-// ---- CryptoEngine ----
 
 struct CryptoEngine::Impl {
     BCRYPT_ALG_HANDLE ecdh_alg = nullptr;
@@ -120,6 +116,19 @@ std::string CryptoEngine::sha256_hex(const uint8_t* data, size_t len) {
     return hex;
 }
 
+std::string CryptoEngine::format_fingerprint(const std::vector<uint8_t>& pub_blob) {
+    if (pub_blob.empty()) return "";
+    const auto d = sha256(pub_blob.data(), pub_blob.size());
+    std::string fp;
+    char buf[4]{};
+    for (size_t i = 0; i < 12 && i < d.size(); ++i) {
+        if (i > 0) fp.push_back(':');
+        std::snprintf(buf, sizeof(buf), "%02X", d[i]);
+        fp.append(buf, 2);
+    }
+    return fp;
+}
+
 std::array<uint8_t, kSha256Size> CryptoEngine::hmac_sha256(
     const uint8_t* key, size_t key_len,
     const uint8_t* data, size_t data_len) {
@@ -150,10 +159,8 @@ std::vector<uint8_t> CryptoEngine::hkdf_sha256(
     const uint8_t* actual_salt = (salt && salt_len > 0) ? salt : zero_salt.data();
     const size_t actual_salt_len = (salt && salt_len > 0) ? salt_len : zero_salt.size();
 
-    // Extract: PRK = HMAC-SHA256(salt, IKM)
     const auto prk = hmac_sha256(actual_salt, actual_salt_len, ikm, ikm_len);
 
-    // Expand
     std::vector<uint8_t> okm;
     okm.reserve(out_len);
     std::vector<uint8_t> t_prev;
@@ -215,7 +222,6 @@ bool CryptoEngine::derive_shared_secret(const std::vector<uint8_t>& peer_public_
         return false;
     }
 
-    // Derive 32 bytes via raw SHA-256 KDF
     BCryptBuffer kdf_params[1]{};
     kdf_params[0].BufferType = KDF_HASH_ALGORITHM;
     kdf_params[0].cbBuffer = static_cast<ULONG>((wcslen(BCRYPT_SHA256_ALGORITHM) + 1) * sizeof(wchar_t));
@@ -237,19 +243,101 @@ bool CryptoEngine::derive_shared_secret(const std::vector<uint8_t>& peer_public_
     return NT_SUCCESS(st);
 }
 
+bool CryptoEngine::generate_ecdsa_keypair(std::vector<uint8_t>& out_private_blob,
+                                          std::vector<uint8_t>& out_public_blob) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    if (!NT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0))) {
+        return false;
+    }
+    bool ok = false;
+    if (NT_SUCCESS(BCryptGenerateKeyPair(alg, &key, 256, 0)) &&
+        NT_SUCCESS(BCryptFinalizeKeyPair(key, 0))) {
+        ULONG priv_sz = 0, pub_sz = 0;
+        if (NT_SUCCESS(BCryptExportKey(key, nullptr, BCRYPT_ECCPRIVATE_BLOB, nullptr, 0, &priv_sz, 0)) &&
+            NT_SUCCESS(BCryptExportKey(key, nullptr, BCRYPT_ECCPUBLIC_BLOB, nullptr, 0, &pub_sz, 0))) {
+            out_private_blob.resize(priv_sz);
+            out_public_blob.resize(pub_sz);
+            if (NT_SUCCESS(BCryptExportKey(key, nullptr, BCRYPT_ECCPRIVATE_BLOB, out_private_blob.data(), priv_sz, &priv_sz, 0)) &&
+                NT_SUCCESS(BCryptExportKey(key, nullptr, BCRYPT_ECCPUBLIC_BLOB, out_public_blob.data(), pub_sz, &pub_sz, 0))) {
+                ok = true;
+            }
+        }
+    }
+    if (key) BCryptDestroyKey(key);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+bool CryptoEngine::ecdsa_sign(const std::vector<uint8_t>& private_blob,
+                              const uint8_t* data, size_t len,
+                              std::vector<uint8_t>& out_signature) {
+    if (private_blob.empty()) return false;
+    const auto digest = sha256(data, len);
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    if (!NT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0))) {
+        return false;
+    }
+    bool ok = false;
+    if (NT_SUCCESS(BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPRIVATE_BLOB, &key,
+                                       const_cast<PUCHAR>(private_blob.data()),
+                                       static_cast<ULONG>(private_blob.size()), 0))) {
+        ULONG sig_sz = 0;
+        if (NT_SUCCESS(BCryptSignHash(key, nullptr, const_cast<PUCHAR>(digest.data()),
+                                      static_cast<ULONG>(digest.size()), nullptr, 0, &sig_sz, 0))) {
+            out_signature.resize(sig_sz);
+            if (NT_SUCCESS(BCryptSignHash(key, nullptr, const_cast<PUCHAR>(digest.data()),
+                                          static_cast<ULONG>(digest.size()), out_signature.data(), sig_sz, &sig_sz, 0))) {
+                out_signature.resize(sig_sz);
+                ok = true;
+            }
+        }
+    }
+    if (key) BCryptDestroyKey(key);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+bool CryptoEngine::ecdsa_verify(const std::vector<uint8_t>& public_blob,
+                                const uint8_t* data, size_t len,
+                                const std::vector<uint8_t>& signature) {
+    if (public_blob.empty() || signature.empty()) return false;
+    const auto digest = sha256(data, len);
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    if (!NT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0))) {
+        return false;
+    }
+    bool ok = false;
+    if (NT_SUCCESS(BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &key,
+                                       const_cast<PUCHAR>(public_blob.data()),
+                                       static_cast<ULONG>(public_blob.size()), 0))) {
+        const NTSTATUS st = BCryptVerifySignature(
+            key, nullptr,
+            const_cast<PUCHAR>(digest.data()), static_cast<ULONG>(digest.size()),
+            const_cast<PUCHAR>(signature.data()), static_cast<ULONG>(signature.size()), 0);
+        ok = NT_SUCCESS(st);
+    }
+    if (key) BCryptDestroyKey(key);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
 SessionKeys CryptoEngine::derive_session_keys(
     const std::vector<uint8_t>& shared_secret,
-    const std::string& pin,
+    const std::string& salt_context,
     const std::string& local_id,
     const std::string& remote_id) {
     SessionKeys sk{};
 
-    // Order peer IDs deterministically so both peers compute identical key material
     const bool local_first = local_id < remote_id;
     const std::string& id_a = local_first ? local_id : remote_id;
     const std::string& id_b = local_first ? remote_id : local_id;
 
-    std::string salt_str = "DeskLink-v1:" + pin;
+    std::string salt_str = "DeskLink-v2:" + salt_context;
     std::string info_a2b = "A->B:" + id_a + "->" + id_b;
     std::string info_b2a = "B->A:" + id_b + "->" + id_a;
 
@@ -286,7 +374,7 @@ std::array<uint8_t, kSha256Size> CryptoEngine::compute_pin_proof(
     const std::string& signer_id) {
     std::vector<uint8_t> msg;
     msg.reserve(client_pub.size() + server_pub.size() + signer_id.size() + 16);
-    const char prefix[] = "DLK_PIN_PROOF";
+    const char prefix[] = "DLK_PIN_PROOF_V2";
     msg.insert(msg.end(), prefix, prefix + sizeof(prefix) - 1);
     msg.insert(msg.end(), client_pub.begin(), client_pub.end());
     msg.insert(msg.end(), server_pub.begin(), server_pub.end());
@@ -301,8 +389,6 @@ bool CryptoEngine::constant_time_equal(const uint8_t* a, const uint8_t* b, size_
     }
     return diff == 0;
 }
-
-// ---- PeerCipher ----
 
 PeerCipher::~PeerCipher() {
     cleanup();

@@ -1,50 +1,51 @@
-# DeskLink
+# DeskLink v2
 
-**DeskLink** is an ultra-low-latency, peer-to-peer **Windows Software KVM & LAN Audio Matrix** written in **C++20** with native Win32/WASAPI/CNG/DirectX 11 APIs. It is engineered to eliminate the latency spikes, key transposition bugs, rigid topologies, and lack of audio sharing found in legacy tools like Mouse Without Borders.
+**DeskLink** is an ultra-low-latency, peer-to-peer **Windows Software KVM & LAN Audio Matrix** written in **C++20** with native Win32/WASAPI/CNG/WIC/OLE/DirectX 11 APIs. It is engineered to eliminate the latency spikes, key transposition bugs, rigid topologies, and lack of audio sharing found in legacy tools like Mouse Without Borders.
 
 ---
 
-## Key Features
+## Key Features (v2.0)
 
-### 1. Peer-to-Peer Mesh KVM (No 4-PC Cap)
-- **Symmetric P2P Mesh**: Any PC can control any other PC using its own mouse and keyboard (with multi-hop `A -> B -> C` transitions).
-- **Zero-Wait Input Hook (`THREAD_PRIORITY_TIME_CRITICAL`)**: Global `WH_MOUSE_LL`, `WH_KEYBOARD_LL`, and `WM_INPUT` Raw Input push into a lock-free SPSC `RingBuffer` and return in microseconds.
-- **High Polling-Rate Coalescing**: Configurable microsecond coalescing window (0 us for Ethernet, 1000-2500 us for Wi-Fi) handles 1000-4000 Hz gaming mice cleanly.
-- **Gaming / 3D Relative Mode**: Streams pure Raw Input `(dx, dy)` deltas for cameras and locked-cursor apps (`Ctrl+Alt+G`).
-- **Strict FIFO Injection (`SendInput`)**: Eliminates out-of-order keystrokes; supports hardware scancodes, media keys, `XButton1/2`, horizontal wheel (`HWHEEL`), Lock key sync (`Caps/Num/Scroll`), and remote `Ctrl+Alt+Del` (`SendSAS`).
-- **Windows Service Mode**: Optional `LocalSystem` service (`--install-service`) for UAC prompts, Task Manager, and Lock Screen control.
+### 1. Peer-to-Peer Mesh KVM & Windows Session Hardening
+- **Symmetric P2P Mesh (No 4-PC Cap)**: Any PC can control any other PC using its own mouse and keyboard (with multi-hop `A -> B -> C` transitions).
+- **Service + Session Agent (`--service` / `--agent`)**: `DeskLinkService` (`LocalSystem`) launches an active-console session child agent via `WTSGetActiveConsoleSessionId` + `CreateProcessAsUserW` that dynamically switches between `Default` and `Winlogon` desktops (`OpenInputDesktop` / `SetThreadDesktop`) over `\\.\pipe\DeskLinkPrivilegedIPC` for UAC, Task Manager, and Lock Screen control plus `SendSAS` (`Ctrl+Alt+Del`).
+- **Clean 1×1 `ClipCursor` Cursor Hiding**: Confines the inactive local cursor to a 1×1 invisible layered capture window with `SetCursor(nullptr)` instead of parking it near screen corners.
+- **Zero-Wait Input Hook (`THREAD_PRIORITY_TIME_CRITICAL`)**: Global `WH_MOUSE_LL`, `WH_KEYBOARD_LL`, and `WM_INPUT` (`RIDEV_INPUTSINK`) push into a lock-free SPSC `RingBuffer` and return in microseconds.
+- **High Polling-Rate Coalescing & Gaming Raw Input**: Configurable coalescing window (`0..5000 us`) handles 1000–4000 Hz gaming mice, plus unclamped Relative Raw Input (`Ctrl+Alt+G`).
+- **Exact Bitset Anti-Stuck Key Tracker & Precision Touchpad**: `InputStateTracker` bitsets (`512` scancodes, `256` VKs, `6` mouse buttons) release every held key/button on focus loss or Wi-Fi drop. Captures & synthesizes 3/4-finger Precision Touchpad swipes and high-resolution smooth scrolling.
+- **Interactive Global Hotkey Binder**: Bind custom keyboard combinations or mouse `XButton1`/`XButton2` directly in **Input & Hotkeys** and persist them in `desklink_config.json`.
 
-### 2. Free 2D Multi-Monitor Topology
-- **Continuous 2D Canvas**: Drag and position multi-monitor PCs freely anywhere (top, bottom, left, right, staggered) with automatic resolution and Per-Monitor DPI compensation.
-- **Edge Ergonomics**: Configurable **dead corners**, **edge delay & push resistance**, **wrap-around**, **cursor lock** (`Ctrl+Alt+L`), per-peer sensitivity, and an animated **transition halo** overlay.
+### 2. Free 2D Multi-Monitor Topology & Hotplug Resilience
+- **Continuous 2D Canvas with Magnetic Snap**: Drag multi-monitor PCs freely anywhere with automatic Per-Monitor DPI compensation, magnetic edge/corner snapping (hold `Alt` to bypass), and luminous cyan bars highlighting active crossing edges.
+- **Hotplug & Power Resilience**: `SystemEventMonitor` listens to `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, `WM_POWERBROADCAST` (Sleep/Resume), and `NotifyIpInterfaceChange` to refresh monitor layouts and reset sockets with exponential backoff automatically.
 
-### 3. Low-Latency LAN Audio Matrix (No Kernel Drivers Required)
-- **Hub Mode & Full N x M Matrix**: Route audio from all secondary PCs into your main headphones, or send audio bidirectionally.
-- **WASAPI Loopback & Windows 10/11 Per-App Process Loopback**: Stream all system audio or isolate/exclude a specific application PID.
-- **Dual Codec**: **PCM16 Lossless** (Ethernet) or **Opus Restricted-Low-Delay** (`2.5 / 5 / 10 / 20 ms` frames with in-band FEC and PLC for Wi-Fi).
-- **Adaptive Jitter Buffer + Clock-Drift Resampling**: Eliminates long-session audio clicks/pops caused by crystal clock differences between PCs.
-- **Mixer & Auto-Ducking**: Per-peer volume/mute/VU meter, Follow-Focus ducking, and Microphone forwarding (Follow-Focus or Push-to-Talk `Ctrl+Alt+M`, with VB-Cable detection).
+### 3. Enthusiast LAN Audio Matrix (No Kernel Drivers Required)
+- **Hub Mode & Full N × M Matrix**: Route audio from all secondary PCs into your main headphones, or send audio bidirectionally.
+- **Real Opus In-Band FEC + PLC**: Encodes with `OPUS_SET_INBAND_FEC(1)` and reconstructs dropped Wi-Fi frames via real `decode_fec(..., decode_fec=1)` from packet `N+1` before falling back to PLC.
+- **Hi-Res PCM24 / 96 kHz & WASAPI Exclusive**: Supports **PCM16**, **PCM24**, and **Opus** at **48 kHz** or **96 kHz**, **16/24-bit**, with optional **WASAPI Exclusive** mode (automatic Shared fallback).
+- **VAD / DTX Silence Gate & E2E Latency**: Configurable threshold (`-70 dBFS` default) and hold timer (`200 ms`) pause audio transmission during silence while optionally injecting `-85 dBFS` comfort noise, alongside live per-peer E2E audio latency and FEC recovery counters.
+- **WASAPI Loopback & Win10/11 Process Loopback + Mic Forwarding**: Isolate or exclude a specific app PID, adjust per-peer gain/mute, enable Follow-Focus Auto-Ducking, or forward your microphone (Follow-Focus or Push-to-Talk with VB-Cable detection).
 
-### 4. Encrypted 3-Plane Transport & Productivity
-- **Zero Head-of-Line Blocking**: Realtime UDP (mouse moves, audio, ping/pong) + Reliable Control TCP (`TCP_NODELAY`) + Separate Bulk TCP (clipboard & files with optional bandwidth cap).
-- **End-to-End Security**: Ephemeral **ECDH P-256** + **HKDF-SHA256** + **PIN HMAC-SHA256** + **AES-256-GCM** with replay protection.
-- **Rich Clipboard & File Transfers**: UTF-8 text, HTML, RTF, DIB images, `Ctrl+C`/`Ctrl+V` files, and Drag & Drop with SHA-256 loop guard.
-- **QoL & Telemetry**: Live RTT, RFC 3550 jitter, packet loss %, Wake-on-LAN (Magic Packet), Lock All (`Ctrl+Alt+K`), Remote Sleep, System Tray (zero GPU/CPU when hidden), and silent startup.
+### 4. TOFU Security, Dual-Stack Networking, WIC PNG Clipboard & Edge Drag & Drop
+- **Dual-Stack IPv4/IPv6 + Native RFC 6762/6763 mDNS**: `AF_INET6` sockets (`IPV6_V6ONLY=0`) + `_desklink._udp.local` multicast discovery alongside UDP broadcast and manual IP/IPv6/Tailscale/ZeroTier connections.
+- **TOFU ECDSA P-256 + DPAPI + AES-256-GCM**: Persistent ECDSA P-256 identity encrypted at rest via Windows **DPAPI** (`CryptProtectData`), PIN verification on first pair (`HMAC-SHA256`), automatic ECDSA signature auth thereafter, and `KeyMismatch` protection with peer revocation in the UI.
+- **WIC Lossless PNG Clipboard & OLE Edge Drag & Drop**: Compresses `CF_DIB`/`CF_DIBV5` screenshots losslessly via Windows Imaging Component (`PNG` preserving 32-bit BGRA alpha), plus 2 px active screen-edge OLE `IDropTarget` strips and virtual `IDataObject` (`CF_HDROP`, `CFSTR_FILEDESCRIPTORW`, `IStream`) drag-out transfers.
+- **Modern Segoe UI Dark Interface**: DirectX 11 + Dear ImGui rendered with `Segoe UI` (`16.5 px`, Latin Extended glyphs) and System Tray zero-idle rendering.
 
 ---
 
 ## Building from Source (Windows 10 / 11)
 
 ### Requirements
-- Visual Studio 2022 (MSVC C++20) + Windows SDK 10.0.20348+
+- Visual Studio 2022 (MSVC C++20, `/W4`) + Windows SDK 10.0.20348+
 - CMake 3.24+
 - Git (for CMake `FetchContent`: `xiph/opus`, `ocornut/imgui`, `nlohmann/json`)
 
-### Build & Test
+### Build & Test (9 CTest Suites)
 ```powershell
 cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release --parallel
-ctest --test-dir build -C Release --output-on-failure
+ctest --test-dir build -C Release --output-on-failure -V
 ```
 
 ### CLI Options
@@ -52,14 +53,17 @@ ctest --test-dir build -C Release --output-on-failure
 DeskLink.exe --help
 DeskLink.exe --minimized
 DeskLink.exe --headless
+DeskLink.exe --config <path>
 DeskLink.exe --setup-firewall
 DeskLink.exe --install-service
 DeskLink.exe --uninstall-service
+DeskLink.exe --service          (Internal Windows SCM)
+DeskLink.exe --agent            (Internal Session Agent spawned by DeskLinkService)
 ```
 
 ---
 
-## Default Hotkeys
+## Default Hotkeys (Customizable in UI)
 - `Ctrl + Alt + 1..9`: Switch focus to Local (`1`) or Remote Peer (`2..9`)
 - `Ctrl + Alt + Home`: Emergency return focus to Local PC
 - `Ctrl + Alt + L`: Toggle Cursor Lock

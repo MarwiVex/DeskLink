@@ -54,7 +54,6 @@ private:
     size_t pos_ = 0;
 };
 
-// Message frame: [uint16_t MsgType][payload...]
 MsgType peek_msg_type(const std::vector<uint8_t>& frame, bool& ok);
 
 std::vector<uint8_t> serialize(const DiscoveryBeaconMsg& m);
@@ -86,6 +85,9 @@ bool deserialize(const uint8_t* data, size_t len, KeyEventMsg& out);
 
 std::vector<uint8_t> serialize(const LockKeysStateMsg& m);
 bool deserialize(const uint8_t* data, size_t len, LockKeysStateMsg& out);
+
+std::vector<uint8_t> serialize(const TouchpadGestureMsg& m);
+bool deserialize(const uint8_t* data, size_t len, TouchpadGestureMsg& out);
 
 std::vector<uint8_t> serialize(const FocusEnterMsg& m);
 bool deserialize(const uint8_t* data, size_t len, FocusEnterMsg& out);

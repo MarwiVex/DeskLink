@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(DeskLink VERSION 1.0.0 LANGUAGES C CXX)
+project(DeskLink VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,10 +64,13 @@ add_library(desklink_core STATIC
     src/common/config.cpp
     src/common/win_utils.cpp
     src/crypto/crypto_engine.cpp
+    src/crypto/identity_store.cpp
     src/protocol/serializer.cpp
     src/topology/monitor_info.cpp
     src/topology/topology_engine.cpp
     src/network/telemetry.cpp
+    src/network/mdns.cpp
+    src/network/network_monitor.cpp
     src/network/discovery.cpp
     src/network/transport.cpp
     src/network/peer_manager.cpp
@@ -79,8 +82,11 @@ add_library(desklink_core STATIC
     src/audio/audio_capture.cpp
     src/audio/audio_playback.cpp
     src/audio/audio_engine.cpp
+    src/transfer/wic_png.cpp
     src/transfer/clipboard_sync.cpp
     src/transfer/file_transfer.cpp
+    src/transfer/edge_drag_drop.cpp
+    src/service/session_agent.cpp
     src/service/win_service.cpp
     src/core/desklink_app.cpp
 )
@@ -107,7 +113,11 @@ target_link_libraries(desklink_core PUBLIC
     ws2_32
     iphlpapi
     bcrypt
+    crypt32
+    windowscodecs
     ole32
+    oleaut32
+    shlwapi
     avrt
     mmdevapi
     d3d11
@@ -150,6 +160,9 @@ set(DESKLINK_TESTS
     test_topology
     test_audio
     test_mesh_loopback
+    test_mdns
+    test_clipboard_png
+    test_input_state
 )
 
 foreach(TEST_NAME ${DESKLINK_TESTS})

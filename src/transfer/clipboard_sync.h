@@ -19,8 +19,8 @@ struct ClipboardCallbacks {
 
 /**
  * Windows clipboard listener & synchronizer:
- * - UTF-8 text, HTML, RTF, DIB images, and CF_HDROP file copy/paste
- * - SHA-256 loop guard prevents ping-pong feedback
+ * - UTF-8 text, HTML, RTF, PNG / CF_DIBV5 (alpha-preserving via WIC), and CF_HDROP files
+ * - SHA-256 loop guard & 5-attempt OpenClipboard retry
  */
 class ClipboardSync {
 public:
@@ -52,6 +52,7 @@ private:
 
     uint32_t cf_html_ = 0;
     uint32_t cf_rtf_ = 0;
+    uint32_t cf_png_ = 0;
     static ClipboardSync* instance_;
 };
 

@@ -1,0 +1,108 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+
+#include "network/network_monitor.h"
+#include "common/logger.h"
+
+namespace desklink {
+
+SystemEventMonitor* SystemEventMonitor::instance_ = nullptr;
+
+SystemEventMonitor::~SystemEventMonitor() {
+    stop();
+}
+
+bool SystemEventMonitor::start(SystemEventCallbacks callbacks) {
+    stop();
+    callbacks_ = std::move(callbacks);
+    instance_ = this;
+    running_ = true;
+
+    NotifyIpInterfaceChange(AF_UNSPEC,
+                            reinterpret_cast<PIPINTERFACE_CHANGE_CALLBACK>(ip_change_callback),
+                            this, FALSE, &ip_notify_handle_);
+
+    worker_ = std::thread(&SystemEventMonitor::thread_proc, this);
+    return true;
+}
+
+void SystemEventMonitor::stop() {
+    running_ = false;
+    if (ip_notify_handle_) {
+        CancelMibChangeNotify2(ip_notify_handle_);
+        ip_notify_handle_ = nullptr;
+    }
+    if (thread_id_ != 0) {
+        PostThreadMessageW(thread_id_, WM_QUIT, 0, 0);
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    hwnd_ = nullptr;
+    thread_id_ = 0;
+    if (instance_ == this) instance_ = nullptr;
+}
+
+void __stdcall SystemEventMonitor::ip_change_callback(void* ctx, void* /*row*/, int /*notification_type*/) {
+    auto* self = static_cast<SystemEventMonitor*>(ctx);
+    if (self && self->running_.load(std::memory_order_acquire) && self->callbacks_.on_network_change) {
+        self->callbacks_.on_network_change();
+    }
+}
+
+LRESULT CALLBACK SystemEventMonitor::wnd_proc(void* hwnd_ptr, unsigned int msg, uintptr_t wparam, intptr_t lparam) {
+    HWND hwnd = static_cast<HWND>(hwnd_ptr);
+    auto* self = instance_;
+    if (self && self->running_.load(std::memory_order_acquire)) {
+        if (msg == WM_POWERBROADCAST) {
+            if (wparam == PBT_APMSUSPEND && self->callbacks_.on_power_suspend) {
+                self->callbacks_.on_power_suspend();
+            } else if ((wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) &&
+                       self->callbacks_.on_power_resume) {
+                self->callbacks_.on_power_resume();
+            }
+        } else if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
+            if (self->callbacks_.on_display_change) {
+                self->callbacks_.on_display_change();
+            }
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wparam, static_cast<LPARAM>(lparam));
+}
+
+void SystemEventMonitor::thread_proc() {
+    thread_id_ = GetCurrentThreadId();
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = reinterpret_cast<WNDPROC>(wnd_proc);
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"DeskLinkSysEventWnd";
+    RegisterClassExW(&wc);
+
+    // Top-level invisible popup receives WM_POWERBROADCAST and WM_DISPLAYCHANGE
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP,
+                                0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+    hwnd_ = hwnd;
+
+    MSG msg{};
+    while (running_ && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (hwnd) DestroyWindow(hwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+}
+
+} // namespace desklink

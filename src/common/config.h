@@ -24,10 +24,12 @@ struct InputSettings {
     bool hide_remote_cursor = true;
     bool transition_halo = true;
     bool gaming_relative_mode = false;
+    bool magnetic_snap_enabled = true;
+    bool touchpad_gestures_enabled = true;
     HotkeyBinding hotkey_cursor_lock{0x0002 | 0x0001, 'L'};     // Ctrl+Alt+L
     HotkeyBinding hotkey_gaming_mode{0x0002 | 0x0001, 'G'};     // Ctrl+Alt+G
     HotkeyBinding hotkey_mic_ptt{0x0002 | 0x0001, 'M'};         // Ctrl+Alt+M
-    HotkeyBinding hotkey_lock_all{0x0002 | 0x0001, 0x2E};       // Ctrl+Alt+Del-ish? VK_END or VK_PAUSE -> let's use Ctrl+Alt+K
+    HotkeyBinding hotkey_lock_all{0x0002 | 0x0001, 'K'};        // Ctrl+Alt+K
     std::vector<HotkeyBinding> peer_hotkeys;                    // Ctrl+Alt+1..9
 };
 
@@ -38,9 +40,16 @@ struct AudioSettings {
     uint32_t target_process_pid = 0;
     bool process_loopback_exclude = false;
     AudioCodecType default_codec = AudioCodecType::Opus;
-    uint32_t frame_us = 5000;               // 2500, 5000, 10000, 20000
-    uint32_t opus_bitrate_kbps = 128;
-    uint32_t initial_jitter_ms = 10;
+    uint32_t sample_rate = 48000;           // 48000 or 96000
+    uint8_t bit_depth = 16;                 // 16 or 24
+    bool exclusive_mode = false;            // WASAPI Exclusive mode (with shared fallback)
+    uint32_t frame_us = 10000;              // 2500, 5000, 10000, 20000
+    uint32_t opus_bitrate_kbps = 256;
+    uint32_t initial_jitter_ms = 20;
+    bool vad_enabled = true;                // Automatic silence gating (DTX)
+    float vad_threshold_dbfs = -70.0f;      // -70 dBFS default
+    uint32_t vad_hold_ms = 200;             // Hold open 200 ms before gating
+    bool comfort_noise_enabled = true;      // Subtle -85 dBFS comfort noise
     bool auto_ducking_follow_focus = false;
     float ducking_factor = 0.25f;           // Unfocused peer volume multiplier
     bool mic_enabled = false;
@@ -72,6 +81,9 @@ struct NetworkSettings {
     uint16_t discovery_port = kDefaultDiscoveryPort;
     uint16_t bulk_port = kDefaultBulkPort;
     bool auto_discovery = true;
+    bool mdns_enabled = true;
+    bool ipv6_enabled = true;
+    bool tofu_require_pin_first_pair = true;
     bool dscp_qos = true;
     NetworkPreset preset = NetworkPreset::MixedLAN;
     std::vector<ManualPeerEntry> manual_peers;

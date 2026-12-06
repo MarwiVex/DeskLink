@@ -26,16 +26,16 @@ void AudioCodec::cleanup() {
 bool AudioCodec::init(AudioCodecType type, uint32_t sample_rate, uint8_t channels, uint32_t opus_bitrate_kbps) {
     cleanup();
     type_ = type;
-    sample_rate_ = sample_rate;
+    sample_rate_ = (type == AudioCodecType::Opus) ? 48000 : sample_rate; // Opus native rate is 48 kHz
     channels_ = channels;
     bitrate_kbps_ = opus_bitrate_kbps;
 
-    if (type_ == AudioCodecType::PCM16) {
+    if (type_ == AudioCodecType::PCM16 || type_ == AudioCodecType::PCM24) {
         return true;
     }
 
     int err = OPUS_OK;
-    enc_ = opus_encoder_create(static_cast<opus_int32>(sample_rate), channels,
+    enc_ = opus_encoder_create(static_cast<opus_int32>(sample_rate_), channels,
                                OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
     if (err != OPUS_OK || !enc_) {
         cleanup();
@@ -48,7 +48,7 @@ bool AudioCodec::init(AudioCodecType type, uint32_t sample_rate, uint8_t channel
     opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(1));
     opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(5));
 
-    dec_ = opus_decoder_create(static_cast<opus_int32>(sample_rate), channels, &err);
+    dec_ = opus_decoder_create(static_cast<opus_int32>(sample_rate_), channels, &err);
     if (err != OPUS_OK || !dec_) {
         cleanup();
         return false;
@@ -66,13 +66,26 @@ void AudioCodec::set_opus_bitrate(uint32_t kbps) {
 bool AudioCodec::encode(const float* pcm_interleaved, uint16_t frame_samples_per_ch, std::vector<uint8_t>& out_bytes) {
     if (!pcm_interleaved || frame_samples_per_ch == 0) return false;
 
+    const size_t total_samples = static_cast<size_t>(frame_samples_per_ch) * channels_;
+
     if (type_ == AudioCodecType::PCM16) {
-        const size_t total_samples = static_cast<size_t>(frame_samples_per_ch) * channels_;
         out_bytes.resize(total_samples * sizeof(int16_t));
         auto* dst = reinterpret_cast<int16_t*>(out_bytes.data());
         for (size_t i = 0; i < total_samples; ++i) {
             const float clamped = std::clamp(pcm_interleaved[i], -1.0f, 1.0f);
             dst[i] = static_cast<int16_t>(std::lrint(clamped * 32767.0f));
+        }
+        return true;
+    }
+
+    if (type_ == AudioCodecType::PCM24) {
+        out_bytes.resize(total_samples * 3);
+        for (size_t i = 0; i < total_samples; ++i) {
+            const float clamped = std::clamp(pcm_interleaved[i], -1.0f, 1.0f);
+            const int32_t v = static_cast<int32_t>(std::llround(static_cast<double>(clamped) * 8388607.0));
+            out_bytes[i * 3 + 0] = static_cast<uint8_t>(v & 0xFF);
+            out_bytes[i * 3 + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+            out_bytes[i * 3 + 2] = static_cast<uint8_t>((v >> 16) & 0xFF);
         }
         return true;
     }
@@ -102,6 +115,19 @@ bool AudioCodec::decode(const uint8_t* bytes, size_t len, uint16_t frame_samples
         return true;
     }
 
+    if (type_ == AudioCodecType::PCM24) {
+        const size_t total_samples = len / 3;
+        out_pcm.resize(total_samples);
+        for (size_t i = 0; i < total_samples; ++i) {
+            int32_t v = static_cast<int32_t>(bytes[i * 3]) |
+                        (static_cast<int32_t>(bytes[i * 3 + 1]) << 8) |
+                        (static_cast<int32_t>(bytes[i * 3 + 2]) << 16);
+            if (v & 0x800000) v |= static_cast<int32_t>(0xFF000000); // Sign extend 24-bit
+            out_pcm[i] = static_cast<float>(static_cast<double>(v) / 8388608.0);
+        }
+        return true;
+    }
+
     if (!dec_) return false;
     out_pcm.resize(static_cast<size_t>(frame_samples_per_ch) * channels_);
     const int decoded = opus_decode_float(dec_, bytes, static_cast<opus_int32>(len),
@@ -114,8 +140,23 @@ bool AudioCodec::decode(const uint8_t* bytes, size_t len, uint16_t frame_samples
     return true;
 }
 
+bool AudioCodec::decode_fec(const uint8_t* next_bytes, size_t len, uint16_t frame_samples_per_ch, std::vector<float>& out_pcm) {
+    if (type_ != AudioCodecType::Opus || !dec_ || !next_bytes || len == 0 || frame_samples_per_ch == 0) {
+        return false;
+    }
+    out_pcm.resize(static_cast<size_t>(frame_samples_per_ch) * channels_);
+    const int decoded = opus_decode_float(dec_, next_bytes, static_cast<opus_int32>(len),
+                                          out_pcm.data(), frame_samples_per_ch, 1 /* decode_fec */);
+    if (decoded <= 0) {
+        out_pcm.clear();
+        return false;
+    }
+    out_pcm.resize(static_cast<size_t>(decoded) * channels_);
+    return true;
+}
+
 bool AudioCodec::decode_plc(uint16_t frame_samples_per_ch, std::vector<float>& out_pcm) {
-    if (type_ == AudioCodecType::PCM16 || !dec_) {
+    if (type_ != AudioCodecType::Opus || !dec_) {
         out_pcm.assign(static_cast<size_t>(frame_samples_per_ch) * channels_, 0.0f);
         return true;
     }

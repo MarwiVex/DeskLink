@@ -10,6 +10,7 @@
 #include <shlobj.h>
 
 #include "transfer/clipboard_sync.h"
+#include "transfer/wic_png.h"
 #include "common/logger.h"
 #include "common/win_utils.h"
 #include "crypto/crypto_engine.h"
@@ -26,6 +27,14 @@ uint64_t hash_prefix_64(const uint8_t* data, size_t len) {
     uint64_t v = 0;
     std::memcpy(&v, d.data(), sizeof(v));
     return v;
+}
+
+bool open_clipboard_retry(HWND hwnd) {
+    for (int i = 0; i < 5; ++i) {
+        if (OpenClipboard(hwnd)) return true;
+        Sleep(10);
+    }
+    return false;
 }
 } // namespace
 
@@ -77,6 +86,7 @@ void ClipboardSync::thread_proc() {
     thread_id_ = GetCurrentThreadId();
     cf_html_ = RegisterClipboardFormatW(L"HTML Format");
     cf_rtf_ = RegisterClipboardFormatW(L"Rich Text Format");
+    cf_png_ = RegisterClipboardFormatW(L"PNG");
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -119,7 +129,7 @@ void ClipboardSync::handle_clipboard_update() {
     }
     if (!s.sync_clipboard) return;
 
-    if (!OpenClipboard(static_cast<HWND>(hwnd_))) return;
+    if (!open_clipboard_retry(static_cast<HWND>(hwnd_))) return;
 
     const size_t max_bytes = static_cast<size_t>(s.max_auto_clipboard_mb) * 1024ULL * 1024ULL;
     ClipboardPayloadMsg payload;
@@ -150,7 +160,6 @@ void ClipboardSync::handle_clipboard_update() {
         }
     }
 
-    // 2. HTML / RTF / DIB / Unicode Text
     auto try_global_bytes = [&](UINT fmt, ClipboardFormatType cfmt) -> bool {
         if (!IsClipboardFormatAvailable(fmt)) return false;
         HANDLE h = GetClipboardData(fmt);
@@ -165,13 +174,44 @@ void ClipboardSync::handle_clipboard_update() {
         return true;
     };
 
-    if (s.sync_images && try_global_bytes(CF_DIB, ClipboardFormatType::DibImage)) {
+    // 2. Images: prefer native PNG (preserves alpha), else compress CF_DIBV5 / CF_DIB -> PNG via WIC
+    if (s.sync_images) {
+        if (cf_png_ && try_global_bytes(cf_png_, ClipboardFormatType::PngImage)) {
+            captured = true;
+        } else {
+            std::vector<uint8_t> raw_dib;
+            UINT dib_fmt = IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5 : (IsClipboardFormatAvailable(CF_DIB) ? CF_DIB : 0);
+            if (dib_fmt != 0) {
+                HANDLE h = GetClipboardData(dib_fmt);
+                if (h) {
+                    const size_t sz = GlobalSize(h);
+                    const void* ptr = GlobalLock(h);
+                    if (ptr && sz > 0 && sz <= max_bytes * 4) {
+                        raw_dib.assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+                    }
+                    if (ptr) GlobalUnlock(h);
+                }
+            }
+            if (!raw_dib.empty()) {
+                std::vector<uint8_t> png_bytes;
+                if (wic_dib_to_png(raw_dib.data(), raw_dib.size(), png_bytes) && png_bytes.size() <= max_bytes) {
+                    payload.format = ClipboardFormatType::PngImage;
+                    payload.data = std::move(png_bytes);
+                    captured = true;
+                } else if (raw_dib.size() <= max_bytes) {
+                    payload.format = ClipboardFormatType::DibImage;
+                    payload.data = std::move(raw_dib);
+                    captured = true;
+                }
+            }
+        }
+    }
+
+    if (!captured && s.sync_html_rtf && cf_html_ && try_global_bytes(cf_html_, ClipboardFormatType::Html)) {
         captured = true;
-    } else if (s.sync_html_rtf && cf_html_ && try_global_bytes(cf_html_, ClipboardFormatType::Html)) {
+    } else if (!captured && s.sync_html_rtf && cf_rtf_ && try_global_bytes(cf_rtf_, ClipboardFormatType::Rtf)) {
         captured = true;
-    } else if (s.sync_html_rtf && cf_rtf_ && try_global_bytes(cf_rtf_, ClipboardFormatType::Rtf)) {
-        captured = true;
-    } else if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+    } else if (!captured && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         HANDLE h = GetClipboardData(CF_UNICODETEXT);
         if (h) {
             const wchar_t* wstr = static_cast<const wchar_t*>(GlobalLock(h));
@@ -211,7 +251,7 @@ void ClipboardSync::apply_remote_clipboard(const ClipboardPayloadMsg& msg) {
     if (!hwnd_) return;
 
     suppress_next_.store(true, std::memory_order_release);
-    if (!OpenClipboard(static_cast<HWND>(hwnd_))) {
+    if (!open_clipboard_retry(static_cast<HWND>(hwnd_))) {
         suppress_next_.store(false, std::memory_order_release);
         return;
     }
@@ -240,6 +280,14 @@ void ClipboardSync::apply_remote_clipboard(const ClipboardPayloadMsg& msg) {
         set_global(cf_rtf_, msg.data.data(), msg.data.size());
     } else if (msg.format == ClipboardFormatType::DibImage) {
         set_global(CF_DIB, msg.data.data(), msg.data.size());
+    } else if (msg.format == ClipboardFormatType::PngImage) {
+        if (cf_png_) {
+            set_global(cf_png_, msg.data.data(), msg.data.size());
+        }
+        std::vector<uint8_t> dibv5;
+        if (wic_png_to_dibv5(msg.data.data(), msg.data.size(), dibv5)) {
+            set_global(CF_DIBV5, dibv5.data(), dibv5.size());
+        }
     }
 
     CloseClipboard();
@@ -268,7 +316,7 @@ void ClipboardSync::set_local_file_drop(const std::vector<std::string>& file_pat
         GlobalUnlock(hg);
 
         suppress_next_.store(true, std::memory_order_release);
-        if (OpenClipboard(static_cast<HWND>(hwnd_))) {
+        if (open_clipboard_retry(static_cast<HWND>(hwnd_))) {
             EmptyClipboard();
             SetClipboardData(CF_HDROP, hg);
             CloseClipboard();

@@ -60,7 +60,6 @@ std::string wide_to_utf8(const std::wstring& w) {
 }
 
 void init_dpi_awareness() {
-    // Per-Monitor V2 DPI Awareness
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         SetProcessDPIAware();
     }
@@ -157,6 +156,35 @@ std::vector<std::string> get_local_ipv4_addresses() {
     return result;
 }
 
+std::vector<std::string> get_local_ipv6_addresses() {
+    std::vector<std::string> result;
+    ULONG buf_len = 32768;
+    std::vector<uint8_t> buf(buf_len);
+    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ULONG ret = GetAdaptersAddresses(AF_INET6, GAA_FLAG_INCLUDE_PREFIX, nullptr, addrs, &buf_len);
+    if (ret == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(buf_len);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        ret = GetAdaptersAddresses(AF_INET6, GAA_FLAG_INCLUDE_PREFIX, nullptr, addrs, &buf_len);
+    }
+    if (ret != NO_ERROR) return result;
+
+    for (auto* a = addrs; a != nullptr; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (auto* u = a->FirstUnicastAddress; u != nullptr; u = u->Next) {
+            if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET6) {
+                auto* sin6 = reinterpret_cast<sockaddr_in6*>(u->Address.lpSockaddr);
+                if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) continue; // Prefer routable/ULA/Tailscale/global v6
+                char ip_buf[INET6_ADDRSTRLEN]{};
+                if (inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf))) {
+                    result.emplace_back(ip_buf);
+                }
+            }
+        }
+    }
+    return result;
+}
+
 std::vector<std::string> get_broadcast_addresses() {
     std::set<std::string> bcasts;
     bcasts.insert("255.255.255.255");
@@ -213,6 +241,36 @@ bool parse_mac(const std::string& str, std::array<uint8_t, 6>& out_mac) {
     }
     for (int i = 0; i < 6; ++i) out_mac[i] = static_cast<uint8_t>(b[i]);
     return true;
+}
+
+std::string format_hotkey_label(const HotkeyBinding& hb) {
+    if (hb.vk_code == 0) return "Unbound";
+    std::string s;
+    if (hb.modifiers & MOD_CONTROL) s += "Ctrl+";
+    if (hb.modifiers & MOD_ALT) s += "Alt+";
+    if (hb.modifiers & MOD_SHIFT) s += "Shift+";
+    if (hb.modifiers & MOD_WIN) s += "Win+";
+
+    if (hb.vk_code == VK_XBUTTON1) return s + "Mouse XButton1";
+    if (hb.vk_code == VK_XBUTTON2) return s + "Mouse XButton2";
+    if (hb.vk_code == VK_HOME) return s + "Home";
+    if (hb.vk_code == VK_END) return s + "End";
+    if (hb.vk_code == VK_PAUSE) return s + "Pause";
+    if (hb.vk_code == VK_SPACE) return s + "Space";
+    if (hb.vk_code >= VK_F1 && hb.vk_code <= VK_F12) {
+        return s + "F" + std::to_string(hb.vk_code - VK_F1 + 1);
+    }
+    if ((hb.vk_code >= '0' && hb.vk_code <= '9') || (hb.vk_code >= 'A' && hb.vk_code <= 'Z')) {
+        s.push_back(static_cast<char>(hb.vk_code));
+        return s;
+    }
+
+    const UINT scan = MapVirtualKeyW(hb.vk_code, MAPVK_VK_TO_VSC);
+    wchar_t name_buf[64]{};
+    if (scan > 0 && GetKeyNameTextW(static_cast<LONG>(scan << 16), name_buf, 64) > 0) {
+        return s + wide_to_utf8(name_buf);
+    }
+    return s + "VK_" + std::to_string(hb.vk_code);
 }
 
 bool send_wake_on_lan(const std::array<uint8_t, 6>& mac, const std::string& broadcast_ip) {
@@ -299,12 +357,14 @@ bool setup_firewall_rules(uint16_t realtime_port, uint16_t discovery_port, uint1
     run_netsh(L"advfirewall firewall delete rule name=\"DeskLink Realtime\"");
     run_netsh(L"advfirewall firewall delete rule name=\"DeskLink Discovery\"");
     run_netsh(L"advfirewall firewall delete rule name=\"DeskLink Bulk\"");
+    run_netsh(L"advfirewall firewall delete rule name=\"DeskLink mDNS\"");
 
     bool ok1 = run_netsh(L"advfirewall firewall add rule name=\"DeskLink Realtime\" dir=in action=allow protocol=UDP localport=" + std::to_wstring(realtime_port) + L" program=\"" + exe + L"\"");
     bool ok2 = run_netsh(L"advfirewall firewall add rule name=\"DeskLink Realtime\" dir=in action=allow protocol=TCP localport=" + std::to_wstring(realtime_port) + L" program=\"" + exe + L"\"");
     bool ok3 = run_netsh(L"advfirewall firewall add rule name=\"DeskLink Discovery\" dir=in action=allow protocol=UDP localport=" + std::to_wstring(discovery_port) + L" program=\"" + exe + L"\"");
     bool ok4 = run_netsh(L"advfirewall firewall add rule name=\"DeskLink Bulk\" dir=in action=allow protocol=TCP localport=" + std::to_wstring(bulk_port) + L" program=\"" + exe + L"\"");
-    return ok1 && ok2 && ok3 && ok4;
+    bool ok5 = run_netsh(L"advfirewall firewall add rule name=\"DeskLink mDNS\" dir=in action=allow protocol=UDP localport=5353 program=\"" + exe + L"\"");
+    return ok1 && ok2 && ok3 && ok4 && ok5;
 }
 
 std::vector<ProcessAudioItem> enumerate_running_processes() {
