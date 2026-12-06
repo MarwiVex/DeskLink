@@ -298,12 +298,17 @@ void AudioPlayback::playback_thread_proc() {
                 ch->vu_r = ch->vu_r * 0.6f + std::clamp(peak_r, 0.0f, 1.0f) * 0.4f;
             }
 
-            // Write mixed audio to WASAPI output buffer (handling sample rate & channel count)
+            // Write mixed audio to WASAPI output buffer (linearly interpolated if sample rate != 48 kHz)
             for (UINT32 i = 0; i < avail; ++i) {
-                const size_t s_idx = std::min<size_t>(
-                    static_cast<size_t>(static_cast<double>(i) * rate_ratio), src_frames - 1);
-                const float l = std::tanh(mix_buf[s_idx * 2]);
-                const float r = std::tanh(mix_buf[s_idx * 2 + 1]);
+                const double src_pos = static_cast<double>(i) * rate_ratio;
+                const size_t s0 = std::min<size_t>(static_cast<size_t>(src_pos), src_frames - 1);
+                const size_t s1 = std::min<size_t>(s0 + 1, src_frames - 1);
+                const float frac = static_cast<float>(src_pos - static_cast<double>(s0));
+
+                float l = mix_buf[s0 * 2] + (mix_buf[s1 * 2] - mix_buf[s0 * 2]) * frac;
+                float r = mix_buf[s0 * 2 + 1] + (mix_buf[s1 * 2 + 1] - mix_buf[s0 * 2 + 1]) * frac;
+                if (std::abs(l) > 0.98f) l = std::tanh(l);
+                if (std::abs(r) > 0.98f) r = std::tanh(r);
 
                 if (out_float && mix_fmt->wBitsPerSample == 32) {
                     float* dst = reinterpret_cast<float*>(out_ptr) + i * out_ch;

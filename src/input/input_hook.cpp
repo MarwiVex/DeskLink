@@ -249,7 +249,7 @@ LRESULT CALLBACK InputHook::ll_key_proc(int code, WPARAM wparam, LPARAM lparam) 
 LRESULT CALLBACK InputHook::raw_wnd_proc(void* hwnd_ptr, unsigned int msg, uintptr_t wparam, intptr_t lparam) {
     HWND hwnd = static_cast<HWND>(hwnd_ptr);
     auto* self = instance_;
-    if (msg == WM_INPUT && self) {
+    if (msg == WM_INPUT && self && self->remote_capture_.load(std::memory_order_acquire)) {
         UINT sz = 0;
         GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
         if (sz > 0 && sz <= 256) {
@@ -319,6 +319,7 @@ void InputHook::dispatch_thread_proc() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     bool has_last_ll = false;
+    int32_t last_x = 0, last_y = 0;
 
     int32_t pending_dx = 0, pending_dy = 0;
     int32_t pending_raw_dx = 0, pending_raw_dy = 0;
@@ -368,34 +369,34 @@ void InputHook::dispatch_thread_proc() {
                 if (remote_capture_.load(std::memory_order_acquire)) {
                     break;
                 }
+                if (!has_last_ll) {
+                    last_x = ev.x;
+                    last_y = ev.y;
+                    has_last_ll = true;
+                }
+                const int32_t dx = ev.x - last_x;
+                const int32_t dy = ev.y - last_y;
+                last_x = ev.x;
+                last_y = ev.y;
                 latest_x = ev.x;
                 latest_y = ev.y;
-                has_last_ll = true;
+                pending_dx += dx;
+                pending_dy += dy;
+                if (!has_pending_move) {
+                    has_pending_move = true;
+                    coalesce_start_us = ev.timestamp_us;
+                }
+                if (coalesce_us == 0) {
+                    flush_moves();
+                }
                 break;
             }
             case CapturedEventKind::MouseRawDelta: {
-                if (remote_capture_.load(std::memory_order_acquire)) {
-                    pending_raw_dx += ev.dx;
-                    pending_raw_dy += ev.dy;
-                    if (!has_pending_raw) {
-                        has_pending_raw = true;
-                        coalesce_start_us = ev.timestamp_us;
-                    }
-                } else {
-                    if (!has_last_ll) {
-                        POINT pt{};
-                        if (GetCursorPos(&pt)) {
-                            latest_x = pt.x;
-                            latest_y = pt.y;
-                            has_last_ll = true;
-                        }
-                    }
-                    pending_dx += ev.dx;
-                    pending_dy += ev.dy;
-                    if (!has_pending_move) {
-                        has_pending_move = true;
-                        coalesce_start_us = ev.timestamp_us;
-                    }
+                pending_raw_dx += ev.dx;
+                pending_raw_dy += ev.dy;
+                if (!has_pending_raw) {
+                    has_pending_raw = true;
+                    coalesce_start_us = ev.timestamp_us;
                 }
                 if (coalesce_us == 0) {
                     flush_moves();

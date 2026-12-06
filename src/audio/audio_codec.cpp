@@ -43,10 +43,10 @@ bool AudioCodec::init(AudioCodecType type, uint32_t sample_rate, uint8_t channel
     }
 
     opus_encoder_ctl(enc_, OPUS_SET_BITRATE(static_cast<opus_int32>(opus_bitrate_kbps * 1000)));
-    opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(5));
+    opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(8));
     opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
     opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(1));
-    opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(3));
+    opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(5));
 
     dec_ = opus_decoder_create(static_cast<opus_int32>(sample_rate), channels, &err);
     if (err != OPUS_OK || !dec_) {

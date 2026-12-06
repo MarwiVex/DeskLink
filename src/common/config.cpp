@@ -50,9 +50,9 @@ void AppConfig::apply_preset(NetworkPreset preset) {
     case NetworkPreset::MixedLAN:
         input.mouse_coalesce_us = 1000;
         audio.default_codec = AudioCodecType::Opus;
-        audio.frame_us = 5000;
-        audio.opus_bitrate_kbps = 160;
-        audio.initial_jitter_ms = 10;
+        audio.frame_us = 10000;
+        audio.opus_bitrate_kbps = 256;
+        audio.initial_jitter_ms = 20;
         network.dscp_qos = true;
         break;
     }

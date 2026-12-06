@@ -262,6 +262,10 @@ void AudioEngine::on_remote_audio_frame(const PeerId& from_peer, const AudioFram
             dec->codec.init(frame.codec, frame.sample_rate, frame.channels, 128);
         }
 
+        // Drop stale out-of-order audio frames if we already moved past them
+        if (dec->has_seq && frame.seq <= dec->last_seq) {
+            return;
+        }
         // Packet Loss Concealment on small gaps (1..3 lost UDP frames)
         if (dec->has_seq && frame.seq > dec->last_seq + 1) {
             const uint32_t lost = std::min<uint32_t>(3, frame.seq - dec->last_seq - 1);
@@ -272,10 +276,8 @@ void AudioEngine::on_remote_audio_frame(const PeerId& from_peer, const AudioFram
                 }
             }
         }
-        if (!dec->has_seq || frame.seq > dec->last_seq) {
-            dec->last_seq = frame.seq;
-            dec->has_seq = true;
-        }
+        dec->last_seq = frame.seq;
+        dec->has_seq = true;
 
         if (!dec->codec.decode(frame.payload.data(), frame.payload.size(), frame.frame_samples, pcm)) {
             return;
