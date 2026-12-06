@@ -1,0 +1,132 @@
+#include "audio/audio_codec.h"
+
+#include <opus.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace desklink {
+
+AudioCodec::~AudioCodec() {
+    cleanup();
+}
+
+void AudioCodec::cleanup() {
+    if (enc_) {
+        opus_encoder_destroy(enc_);
+        enc_ = nullptr;
+    }
+    if (dec_) {
+        opus_decoder_destroy(dec_);
+        dec_ = nullptr;
+    }
+}
+
+bool AudioCodec::init(AudioCodecType type, uint32_t sample_rate, uint8_t channels, uint32_t opus_bitrate_kbps) {
+    cleanup();
+    type_ = type;
+    sample_rate_ = sample_rate;
+    channels_ = channels;
+    bitrate_kbps_ = opus_bitrate_kbps;
+
+    if (type_ == AudioCodecType::PCM16) {
+        return true;
+    }
+
+    int err = OPUS_OK;
+    enc_ = opus_encoder_create(static_cast<opus_int32>(sample_rate), channels,
+                               OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
+    if (err != OPUS_OK || !enc_) {
+        cleanup();
+        return false;
+    }
+
+    opus_encoder_ctl(enc_, OPUS_SET_BITRATE(static_cast<opus_int32>(opus_bitrate_kbps * 1000)));
+    opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(5));
+    opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+    opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(1));
+    opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(3));
+
+    dec_ = opus_decoder_create(static_cast<opus_int32>(sample_rate), channels, &err);
+    if (err != OPUS_OK || !dec_) {
+        cleanup();
+        return false;
+    }
+    return true;
+}
+
+void AudioCodec::set_opus_bitrate(uint32_t kbps) {
+    bitrate_kbps_ = kbps;
+    if (enc_) {
+        opus_encoder_ctl(enc_, OPUS_SET_BITRATE(static_cast<opus_int32>(kbps * 1000)));
+    }
+}
+
+bool AudioCodec::encode(const float* pcm_interleaved, uint16_t frame_samples_per_ch, std::vector<uint8_t>& out_bytes) {
+    if (!pcm_interleaved || frame_samples_per_ch == 0) return false;
+
+    if (type_ == AudioCodecType::PCM16) {
+        const size_t total_samples = static_cast<size_t>(frame_samples_per_ch) * channels_;
+        out_bytes.resize(total_samples * sizeof(int16_t));
+        auto* dst = reinterpret_cast<int16_t*>(out_bytes.data());
+        for (size_t i = 0; i < total_samples; ++i) {
+            const float clamped = std::clamp(pcm_interleaved[i], -1.0f, 1.0f);
+            dst[i] = static_cast<int16_t>(std::lrint(clamped * 32767.0f));
+        }
+        return true;
+    }
+
+    if (!enc_) return false;
+    out_bytes.resize(4000);
+    const int n = opus_encode_float(enc_, pcm_interleaved, frame_samples_per_ch,
+                                    out_bytes.data(), static_cast<opus_int32>(out_bytes.size()));
+    if (n < 0) {
+        out_bytes.clear();
+        return false;
+    }
+    out_bytes.resize(static_cast<size_t>(n));
+    return true;
+}
+
+bool AudioCodec::decode(const uint8_t* bytes, size_t len, uint16_t frame_samples_per_ch, std::vector<float>& out_pcm) {
+    if (!bytes || len == 0 || frame_samples_per_ch == 0) return false;
+
+    if (type_ == AudioCodecType::PCM16) {
+        const size_t total_samples = len / sizeof(int16_t);
+        out_pcm.resize(total_samples);
+        const auto* src = reinterpret_cast<const int16_t*>(bytes);
+        for (size_t i = 0; i < total_samples; ++i) {
+            out_pcm[i] = static_cast<float>(src[i]) / 32768.0f;
+        }
+        return true;
+    }
+
+    if (!dec_) return false;
+    out_pcm.resize(static_cast<size_t>(frame_samples_per_ch) * channels_);
+    const int decoded = opus_decode_float(dec_, bytes, static_cast<opus_int32>(len),
+                                          out_pcm.data(), frame_samples_per_ch, 0);
+    if (decoded < 0) {
+        out_pcm.clear();
+        return false;
+    }
+    out_pcm.resize(static_cast<size_t>(decoded) * channels_);
+    return true;
+}
+
+bool AudioCodec::decode_plc(uint16_t frame_samples_per_ch, std::vector<float>& out_pcm) {
+    if (type_ == AudioCodecType::PCM16 || !dec_) {
+        out_pcm.assign(static_cast<size_t>(frame_samples_per_ch) * channels_, 0.0f);
+        return true;
+    }
+    out_pcm.resize(static_cast<size_t>(frame_samples_per_ch) * channels_);
+    const int decoded = opus_decode_float(dec_, nullptr, 0, out_pcm.data(), frame_samples_per_ch, 0);
+    if (decoded < 0) {
+        out_pcm.assign(static_cast<size_t>(frame_samples_per_ch) * channels_, 0.0f);
+        return false;
+    }
+    out_pcm.resize(static_cast<size_t>(decoded) * channels_);
+    return true;
+}
+
+} // namespace desklink

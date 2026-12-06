@@ -1,0 +1,160 @@
+#include "ui/ui_window.h"
+#include "common/win_utils.h"
+
+#include <imgui.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace desklink {
+
+void UiWindow::render_tab_topology() {
+    const auto cfg = app_.config_copy();
+    const auto peers = app_.peer_manager().peers();
+    const auto canvas_mons = app_.topology().all_canvas_monitors();
+    const PeerId focus = app_.active_focus_peer();
+
+    ImGui::TextWrapped("Drag each PC's monitor group freely to match your physical desk layout (left/right/above/below/staggered). Multi-monitor & DPI differences are compensated automatically.");
+    ImGui::SliderFloat("Canvas Zoom", &state_.canvas_zoom, 0.06f, 0.35f, "%.2fx");
+    ImGui::SameLine();
+    if (ImGui::Button("Reset View")) {
+        state_.canvas_zoom = 0.14f;
+        state_.canvas_pan_x = 120.0f;
+        state_.canvas_pan_y = 90.0f;
+    }
+
+    const ImVec2 canvas_p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 canvas_sz(avail.x, std::max(240.0f, avail.y - 115.0f));
+    const ImVec2 canvas_p1(canvas_p0.x + canvas_sz.x, canvas_p0.y + canvas_sz.y);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(canvas_p0, canvas_p1, IM_COL32(18, 22, 30, 255), 6.0f);
+    dl->AddRect(canvas_p0, canvas_p1, IM_COL32(55, 65, 85, 255), 6.0f);
+    dl->PushClipRect(canvas_p0, canvas_p1, true);
+
+    // Subtle background grid
+    const float grid_step = 40.0f;
+    for (float x = fmodf(state_.canvas_pan_x, grid_step); x < canvas_sz.x; x += grid_step) {
+        dl->AddLine(ImVec2(canvas_p0.x + x, canvas_p0.y), ImVec2(canvas_p0.x + x, canvas_p1.y), IM_COL32(32, 38, 50, 180));
+    }
+    for (float y = fmodf(state_.canvas_pan_y, grid_step); y < canvas_sz.y; y += grid_step) {
+        dl->AddLine(ImVec2(canvas_p0.x, canvas_p0.y + y), ImVec2(canvas_p1.x, canvas_p0.y + y), IM_COL32(32, 38, 50, 180));
+    }
+
+    ImGui::InvisibleButton("TopologyCanvas", canvas_sz, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    const bool hovered = ImGui::IsItemHovered();
+    const ImGuiIO& io = ImGui::GetIO();
+
+    if (hovered && ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
+        state_.canvas_pan_x += io.MouseDelta.x;
+        state_.canvas_pan_y += io.MouseDelta.y;
+    }
+    if (hovered && io.MouseWheel != 0.0f) {
+        state_.canvas_zoom = std::clamp(state_.canvas_zoom + io.MouseWheel * 0.015f, 0.06f, 0.35f);
+    }
+
+    static PeerId dragging_peer;
+    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        dragging_peer.clear();
+        const float mx = (io.MousePos.x - canvas_p0.x - state_.canvas_pan_x) / state_.canvas_zoom;
+        const float my = (io.MousePos.y - canvas_p0.y - state_.canvas_pan_y) / state_.canvas_zoom;
+        for (const auto& cm : canvas_mons) {
+            if (mx >= cm.cx && mx <= cm.cx + cm.cw && my >= cm.cy && my <= cm.cy + cm.ch) {
+                dragging_peer = cm.peer_id;
+                state_.selected_peer = cm.peer_id;
+                break;
+            }
+        }
+    }
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        if (!dragging_peer.empty()) {
+            app_.save_config();
+        }
+        dragging_peer.clear();
+    }
+    if (!dragging_peer.empty() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+        if (auto lay = app_.topology().get_peer_layout(dragging_peer)) {
+            const float nx = lay->canvas_x + io.MouseDelta.x / state_.canvas_zoom;
+            const float ny = lay->canvas_y + io.MouseDelta.y / state_.canvas_zoom;
+            app_.topology().set_peer_position(dragging_peer, nx, ny);
+        }
+    }
+
+    // Draw monitors on canvas
+    for (const auto& cm : canvas_mons) {
+        const ImVec2 p0(canvas_p0.x + state_.canvas_pan_x + cm.cx * state_.canvas_zoom,
+                        canvas_p0.y + state_.canvas_pan_y + cm.cy * state_.canvas_zoom);
+        const ImVec2 p1(p0.x + cm.cw * state_.canvas_zoom,
+                        p0.y + cm.ch * state_.canvas_zoom);
+
+        const bool is_local = (cm.peer_id == cfg.network.local_peer_id);
+        const bool is_focused = (cm.peer_id == focus);
+        const bool is_selected = (cm.peer_id == state_.selected_peer);
+
+        bool is_online = is_local;
+        std::string label = is_local ? cfg.network.hostname : cm.peer_id;
+        for (const auto& p : peers) {
+            if (p.id == cm.peer_id) {
+                is_online = (p.state == PeerConnectionState::Connected);
+                if (!p.hostname.empty()) label = p.hostname;
+                break;
+            }
+        }
+
+        ImU32 fill = is_local ? IM_COL32(24, 68, 108, 220)
+                              : (is_online ? IM_COL32(28, 86, 78, 220) : IM_COL32(55, 55, 65, 200));
+        ImU32 border = is_focused ? IM_COL32(56, 189, 248, 255)
+                                  : (is_selected ? IM_COL32(250, 204, 21, 255) : IM_COL32(110, 130, 160, 220));
+        const float thick = is_focused ? 3.0f : 1.5f;
+
+        dl->AddRectFilled(p0, p1, fill, 4.0f);
+        dl->AddRect(p0, p1, border, 4.0f, 0, thick);
+
+        char info_buf[128]{};
+        std::snprintf(info_buf, sizeof(info_buf), "%s\n%dx%d (%u%%)",
+                      label.c_str(), cm.os_rect.width, cm.os_rect.height,
+                      static_cast<unsigned>((cm.os_rect.dpi * 100) / 96));
+        dl->AddText(ImVec2(p0.x + 6.0f, p0.y + 6.0f), IM_COL32(240, 245, 255, 255), info_buf);
+    }
+
+    dl->PopClipRect();
+
+    // Selected peer controls footer
+    ImGui::Spacing();
+    if (!state_.selected_peer.empty()) {
+        float sens = app_.topology().peer_sensitivity(state_.selected_peer);
+        ImGui::SetNextItemWidth(180.0f);
+        if (ImGui::SliderFloat("Peer Sensitivity", &sens, 0.25f, 3.0f, "%.2fx")) {
+            app_.topology().set_peer_sensitivity(state_.selected_peer, sens);
+            app_.save_config();
+        }
+        if (state_.selected_peer != cfg.network.local_peer_id) {
+            ImGui::SameLine();
+            if (ImGui::Button("Switch Focus")) {
+                app_.switch_focus_to_peer(state_.selected_peer);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Lock")) {
+                app_.trigger_remote_action(state_.selected_peer, SystemActionType::LockWorkstation);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Sleep")) {
+                app_.trigger_remote_action(state_.selected_peer, SystemActionType::Sleep);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Wake-on-LAN")) {
+                app_.trigger_wake_on_lan(state_.selected_peer);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Ctrl+Alt+Del")) {
+                app_.trigger_remote_action(state_.selected_peer, SystemActionType::SendSAS);
+            }
+        }
+    } else {
+        ImGui::TextDisabled("Click any monitor above to adjust sensitivity or send remote actions. Right-drag to pan, scroll to zoom.");
+    }
+}
+
+} // namespace desklink

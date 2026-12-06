@@ -1,0 +1,28 @@
+# Build artifacts
+build/
+out/
+cmake-build-*/
+.vs/
+
+# CMake FetchContent cache
+_deps/
+
+# Binaries & Debug files
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.obj
+
+# User config & local state
+desklink_config.json
+*.log
+*.bak
+
+# IDE
+.vscode/
+.idea/
+*.user
+*.suo
