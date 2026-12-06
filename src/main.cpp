@@ -115,11 +115,34 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return desklink::WinService::run_service_main(config_path);
     }
 
+    HANDLE single_mutex = nullptr;
+    if (!headless) {
+        single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\DeskLinkSingleInstanceMutex");
+        if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            HWND existing = FindWindowW(L"DeskLinkMainWindow", nullptr);
+            if (existing) {
+                PostMessageW(existing, WM_APP + 100, 0, WM_LBUTTONUP);
+            } else {
+                MessageBoxW(nullptr,
+                            L"DeskLink is already running in the background or System Tray.",
+                            L"DeskLink", MB_OK | MB_ICONINFORMATION);
+            }
+            CloseHandle(single_mutex);
+            return 0;
+        }
+    }
+
     desklink::Logger::instance().set_file_output(desklink::get_exe_dir() + "\\desklink.log");
 
     desklink::DeskLinkApp app;
     if (!app.start(config_path, headless)) {
         desklink::log_error("Failed to start DeskLink engine");
+        if (!headless) {
+            MessageBoxW(nullptr,
+                        L"Failed to start DeskLink network engine (ports 24800/24802 may be in use).\nSee desklink.log for details.",
+                        L"DeskLink Error", MB_OK | MB_ICONERROR);
+        }
+        if (single_mutex) CloseHandle(single_mutex);
         return 1;
     }
 
@@ -136,5 +159,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     desklink::UiWindow ui(app);
     const int rc = ui.run(minimized || cfg.start_minimized);
     app.stop();
+    if (single_mutex) CloseHandle(single_mutex);
     return rc;
 }

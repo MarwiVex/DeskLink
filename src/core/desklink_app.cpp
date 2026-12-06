@@ -161,6 +161,18 @@ void DeskLinkApp::save_config() const {
     copy.save(config_path_);
 }
 
+void DeskLinkApp::broadcast_topology() {
+    TopologyUpdateMsg upd;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        upd.peer_id = config_.network.local_peer_id;
+    }
+    upd.monitors = enumerate_local_monitors();
+    upd.layouts = topology_.export_layouts();
+    peers_.broadcast_control(serialize(upd));
+    save_config();
+}
+
 AppConfig DeskLinkApp::config_copy() const {
     std::lock_guard<std::mutex> lock(cfg_mutex_);
     AppConfig c = config_;
@@ -435,21 +447,73 @@ void DeskLinkApp::handle_local_mouse_move(int32_t x, int32_t y, int32_t dx, int3
 }
 
 void DeskLinkApp::handle_local_mouse_raw(int32_t dx, int32_t dy, uint64_t ts_us) {
-    if (!is_gaming_mode()) return;
-    const PeerId cur = active_focus_peer();
+    if (dx == 0 && dy == 0) return;
+
+    InputSettings in_cfg;
     std::string local_id;
     {
         std::lock_guard<std::mutex> lock(cfg_mutex_);
+        in_cfg = config_.input;
         local_id = config_.network.local_peer_id;
     }
+
+    const PeerId cur = active_focus_peer();
     if (cur.empty() || cur == local_id) return;
 
     const float sens = topology_.peer_sensitivity(cur);
-    MouseMoveRelMsg msg;
+    const int32_t sdx = static_cast<int32_t>(std::lround(static_cast<float>(dx) * sens));
+    const int32_t sdy = static_cast<int32_t>(std::lround(static_cast<float>(dy) * sens));
+
+    if (is_gaming_mode()) {
+        MouseMoveRelMsg msg;
+        msg.seq = mouse_seq_.fetch_add(1, std::memory_order_relaxed);
+        msg.dx = sdx;
+        msg.dy = sdy;
+        msg.timestamp_us = ts_us;
+        peers_.send_realtime(cur, serialize(msg));
+        return;
+    }
+
+    int32_t rx = 0, ry = 0;
+    {
+        std::lock_guard<std::mutex> fl(focus_mutex_);
+        rx = remote_cursor_x_;
+        ry = remote_cursor_y_;
+    }
+
+    const auto cross = topology_.evaluate_crossing(
+        cur, rx, ry, sdx, sdy, ts_us, in_cfg, is_cursor_locked());
+    if (cross.crossed) {
+        if (cross.target_peer == local_id) {
+            return_focus_local();
+            MouseMoveAbsMsg local_jump;
+            local_jump.target_x = cross.target_os_x;
+            local_jump.target_y = cross.target_os_y;
+            local_jump.norm_x = cross.norm_x;
+            local_jump.norm_y = cross.norm_y;
+            input_injector_.enqueue(local_jump);
+            if (in_cfg.transition_halo) overlay_.show_halo(cross.target_os_x, cross.target_os_y);
+        } else {
+            switch_focus_to_peer(cross.target_peer, cross.target_os_x, cross.target_os_y);
+        }
+        return;
+    }
+
+    rx += sdx;
+    ry += sdy;
+    topology_.clamp_to_peer(cur, rx, ry);
+    {
+        std::lock_guard<std::mutex> fl(focus_mutex_);
+        remote_cursor_x_ = rx;
+        remote_cursor_y_ = ry;
+    }
+
+    MouseMoveAbsMsg msg;
     msg.seq = mouse_seq_.fetch_add(1, std::memory_order_relaxed);
-    msg.dx = static_cast<int32_t>(std::lround(static_cast<float>(dx) * sens));
-    msg.dy = static_cast<int32_t>(std::lround(static_cast<float>(dy) * sens));
+    msg.target_x = rx;
+    msg.target_y = ry;
     msg.timestamp_us = ts_us;
+    topology_.to_normalized(cur, rx, ry, msg.norm_x, msg.norm_y);
     peers_.send_realtime(cur, serialize(msg));
 }
 
@@ -513,6 +577,12 @@ void DeskLinkApp::on_control_msg(const PeerId& from, MsgType type, const std::ve
     } else if (type == MsgType::FocusEnter) {
         FocusEnterMsg m;
         if (deserialize(frame.data(), frame.size(), m)) {
+            // Prevent dual-capture deadlock: if this PC was capturing remotely, release immediately
+            if (input_hook_.is_remote_capture()) {
+                input_hook_.set_remote_capture(false, 0, 0);
+                std::lock_guard<std::mutex> fl(focus_mutex_);
+                active_peer_ = config_.network.local_peer_id;
+            }
             MouseMoveAbsMsg jump;
             jump.target_x = m.entry_x;
             jump.target_y = m.entry_y;
@@ -544,7 +614,12 @@ void DeskLinkApp::on_control_msg(const PeerId& from, MsgType type, const std::ve
     } else if (type == MsgType::TopologyUpdate) {
         TopologyUpdateMsg m;
         if (deserialize(frame.data(), frame.size(), m)) {
-            topology_.upsert_peer(from, "", m.monitors);
+            if (!m.layouts.empty()) {
+                topology_.load_layouts(m.layouts);
+                save_config();
+            } else {
+                topology_.upsert_peer(from, "", m.monitors);
+            }
         }
     }
 }

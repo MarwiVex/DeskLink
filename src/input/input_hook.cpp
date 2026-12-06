@@ -64,6 +64,7 @@ void InputHook::update_settings(const InputSettings& settings) {
 void InputHook::set_remote_capture(bool active, int32_t anchor_x, int32_t anchor_y) {
     anchor_x_.store(anchor_x, std::memory_order_relaxed);
     anchor_y_.store(anchor_y, std::memory_order_relaxed);
+    reset_ll_tracking_.store(true, std::memory_order_release);
     remote_capture_.store(active, std::memory_order_release);
 }
 
@@ -145,14 +146,14 @@ LRESULT CALLBACK InputHook::ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam
 
     switch (wparam) {
     case WM_MOUSEMOVE: {
+        if (capturing) {
+            return 1; // Raw Input (WM_INPUT) handles unclamped remote deltas
+        }
         ev.kind = CapturedEventKind::MouseMoveLL;
         ev.x = ms->pt.x;
         ev.y = ms->pt.y;
         self->queue_.push(ev);
         SetEvent(static_cast<HANDLE>(self->wake_event_));
-        if (capturing) {
-            return 1; // Freeze local cursor at anchor while remote is active
-        }
         break;
     }
     case WM_LBUTTONDOWN:
@@ -354,8 +355,20 @@ void InputHook::dispatch_thread_proc() {
 
         CapturedEvent ev;
         while (queue_.pop(ev)) {
+            if (reset_ll_tracking_.exchange(false, std::memory_order_acq_rel)) {
+                has_last_ll = false;
+                pending_dx = 0;
+                pending_dy = 0;
+                has_pending_move = false;
+                pending_raw_dx = 0;
+                pending_raw_dy = 0;
+                has_pending_raw = false;
+            }
             switch (ev.kind) {
             case CapturedEventKind::MouseMoveLL: {
+                if (remote_capture_.load(std::memory_order_acquire)) {
+                    break;
+                }
                 if (!has_last_ll) {
                     last_x = ev.x;
                     last_y = ev.y;
@@ -363,10 +376,8 @@ void InputHook::dispatch_thread_proc() {
                 }
                 const int32_t dx = ev.x - last_x;
                 const int32_t dy = ev.y - last_y;
-                if (!remote_capture_.load(std::memory_order_acquire)) {
-                    last_x = ev.x;
-                    last_y = ev.y;
-                }
+                last_x = ev.x;
+                last_y = ev.y;
                 latest_x = ev.x;
                 latest_y = ev.y;
                 pending_dx += dx;

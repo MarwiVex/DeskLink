@@ -82,6 +82,7 @@ private:
     RingBuffer<CapturedEvent, 4096> queue_;
     std::atomic<bool> running_{false};
     std::atomic<bool> remote_capture_{false};
+    std::atomic<bool> reset_ll_tracking_{false};
     std::atomic<int32_t> anchor_x_{0};
     std::atomic<int32_t> anchor_y_{0};
 

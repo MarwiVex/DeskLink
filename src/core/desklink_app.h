@@ -35,6 +35,7 @@ public:
     void stop();
 
     void save_config() const;
+    void broadcast_topology();
     AppConfig config_copy() const;
     void update_config(const AppConfig& new_cfg);
     void apply_network_preset(NetworkPreset preset);

@@ -151,6 +151,7 @@ struct SystemActionMsg {
 struct TopologyUpdateMsg {
     PeerId peer_id;
     std::vector<MonitorRect> monitors;
+    std::vector<PeerLayout> layouts;
 };
 
 struct DragDropNotifyMsg {

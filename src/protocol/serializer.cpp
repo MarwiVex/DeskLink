@@ -484,17 +484,45 @@ bool deserialize(const uint8_t* data, size_t len, SystemActionMsg& out) {
 }
 
 std::vector<uint8_t> serialize(const TopologyUpdateMsg& m) {
-    ByteWriter w(256);
+    ByteWriter w(512);
     w.write_u16(static_cast<uint16_t>(MsgType::TopologyUpdate));
     w.write_string(m.peer_id);
     write_monitors(w, m.monitors);
+    const uint16_t lcnt = static_cast<uint16_t>(m.layouts.size() > 64 ? 64 : m.layouts.size());
+    w.write_u16(lcnt);
+    for (uint16_t i = 0; i < lcnt; ++i) {
+        const auto& pl = m.layouts[i];
+        w.write_string(pl.peer_id);
+        w.write_string(pl.hostname);
+        w.write_f32(pl.canvas_x);
+        w.write_f32(pl.canvas_y);
+        w.write_f32(pl.sensitivity);
+        write_monitors(w, pl.monitors);
+    }
     return w.take();
 }
 
 bool deserialize(const uint8_t* data, size_t len, TopologyUpdateMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::TopologyUpdate, ok);
-    return ok && r.read_string(out.peer_id, 64) && read_monitors(r, out.monitors);
+    if (!ok || !r.read_string(out.peer_id, 64) || !read_monitors(r, out.monitors)) return false;
+    if (r.remaining() >= 2) {
+        uint16_t lcnt = 0;
+        if (!r.read_u16(lcnt) || lcnt > 64) return false;
+        out.layouts.resize(lcnt);
+        for (uint16_t i = 0; i < lcnt; ++i) {
+            auto& pl = out.layouts[i];
+            if (!r.read_string(pl.peer_id, 64) ||
+                !r.read_string(pl.hostname, 256) ||
+                !r.read_f32(pl.canvas_x) ||
+                !r.read_f32(pl.canvas_y) ||
+                !r.read_f32(pl.sensitivity) ||
+                !read_monitors(r, pl.monitors)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 std::vector<uint8_t> serialize(const DragDropNotifyMsg& m) {

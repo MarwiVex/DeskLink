@@ -70,7 +70,7 @@ void UiWindow::render_tab_topology() {
     }
     if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         if (!dragging_peer.empty()) {
-            app_.save_config();
+            app_.broadcast_topology();
         }
         dragging_peer.clear();
     }

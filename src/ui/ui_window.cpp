@@ -180,6 +180,7 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (lParam == WM_LBUTTONDBLCLK || lParam == WM_LBUTTONUP) {
             g_minimized_to_tray = false;
             ShowWindow(hWnd, SW_SHOW);
+            ShowWindow(hWnd, SW_RESTORE);
             SetForegroundWindow(hWnd);
         } else if (lParam == WM_RBUTTONUP) {
             show_tray_menu(hWnd);
