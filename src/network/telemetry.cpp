@@ -14,23 +14,30 @@ void PeerTelemetry::record_ping_rtt(double rtt_ms) {
     }
 }
 
-void PeerTelemetry::record_udp_arrival(uint32_t seq, uint64_t remote_ts_us, uint64_t local_rx_us, size_t bytes) {
+void PeerTelemetry::record_udp_arrival(UdpStreamKind kind, uint32_t seq, uint64_t remote_ts_us,
+                                       uint64_t local_rx_us, size_t bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     snap_.packets_recv++;
     rx_bytes_accum_ += bytes;
 
-    if (!has_last_seq_) {
-        has_last_seq_ = true;
-        last_seq_ = seq;
-        expected_packets_ = 1;
-    } else if (seq > last_seq_) {
-        const uint32_t gap = seq - last_seq_;
-        expected_packets_ += gap;
-        if (gap > 1) {
-            lost_packets_ += (gap - 1);
-            snap_.packets_lost = lost_packets_;
+    const size_t idx = static_cast<size_t>(kind) < streams_.size() ? static_cast<size_t>(kind) : 0;
+    StreamState& st = streams_[idx];
+
+    if (!st.has_last_seq) {
+        st.has_last_seq = true;
+        st.last_seq = seq;
+        expected_packets_ += 1;
+    } else {
+        const int32_t delta = static_cast<int32_t>(seq - st.last_seq);
+        if (delta > 0) {
+            const uint32_t gap = static_cast<uint32_t>(delta);
+            expected_packets_ += gap;
+            if (gap > 1) {
+                lost_packets_ += (gap - 1);
+                snap_.packets_lost = lost_packets_;
+            }
+            st.last_seq = seq;
         }
-        last_seq_ = seq;
     }
 
     if (expected_packets_ > 0) {
@@ -41,14 +48,22 @@ void PeerTelemetry::record_udp_arrival(uint32_t seq, uint64_t remote_ts_us, uint
 
     if (remote_ts_us > 0) {
         const double transit = static_cast<double>(local_rx_us) - static_cast<double>(remote_ts_us);
-        if (has_last_transit_) {
-            const double d = std::abs(transit - last_transit_us_);
+        if (st.has_last_transit) {
+            const double d = std::abs(transit - st.last_transit_us);
             ewma_jitter_us_ += (d - ewma_jitter_us_) / 16.0;
             snap_.jitter_ms = ewma_jitter_us_ / 1000.0;
         }
-        last_transit_us_ = transit;
-        has_last_transit_ = true;
+        st.last_transit_us = transit;
+        st.has_last_transit = true;
     }
+}
+
+void PeerTelemetry::record_udp_arrival(UdpStreamKind kind, uint32_t seq, uint64_t packet_bytes, uint64_t now_us) {
+    record_udp_arrival(kind, seq, 0, now_us, static_cast<size_t>(packet_bytes));
+}
+
+void PeerTelemetry::record_udp_arrival(uint32_t seq, uint64_t remote_ts_us, uint64_t local_rx_us, size_t bytes) {
+    record_udp_arrival(UdpStreamKind::Mouse, seq, remote_ts_us, local_rx_us, bytes);
 }
 
 void PeerTelemetry::record_tx_bytes(size_t bytes) {

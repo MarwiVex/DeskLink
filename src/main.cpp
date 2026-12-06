@@ -16,12 +16,28 @@
 #include "service/win_service.h"
 #include "ui/ui_window.h"
 
+#include <atomic>
 #include <cstdio>
 #include <iostream>
 #include <string>
 #include <vector>
 
 namespace {
+std::atomic<bool> g_headless_stop{false};
+
+BOOL WINAPI headless_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        g_headless_stop.store(true, std::memory_order_release);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 void attach_parent_console_if_needed() {
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         FILE* f = nullptr;
@@ -157,11 +173,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const auto cfg = app.config_copy();
     if (headless) {
         attach_parent_console_if_needed();
+        SetConsoleCtrlHandler(headless_ctrl_handler, TRUE);
         desklink::Logger::instance().set_console_output(true);
         std::cout << "DeskLink running headless. Press Ctrl+C to stop.\n";
-        while (true) {
-            Sleep(500);
+        while (!g_headless_stop.load(std::memory_order_acquire)) {
+            Sleep(100);
         }
+        app.stop();
+        if (single_mutex) CloseHandle(single_mutex);
+        return 0;
     }
 
     desklink::UiWindow ui(app);

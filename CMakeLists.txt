@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
-project(DeskLink VERSION 2.0.0 LANGUAGES C CXX)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+project(DeskLink VERSION 2.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,6 +24,7 @@ FetchContent_Declare(
 set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
 set(OPUS_BUILD_TESTING  OFF CACHE BOOL "" FORCE)
 set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
 set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
@@ -129,6 +131,9 @@ target_link_libraries(desklink_core PUBLIC
     wtsapi32
     powrprof
     sas
+    winmm
+    hid
+    comdlg32
     user32
     gdi32
 )
@@ -143,7 +148,13 @@ add_executable(DeskLink WIN32
     src/ui/tab_network.cpp
     src/ui/tab_system.cpp
     src/main.cpp
+    resources/desklink.rc
+    resources/desklink.manifest
 )
+
+if(MSVC)
+    target_compile_options(DeskLink PRIVATE /W4 /utf-8 /EHsc /permissive-)
+endif()
 
 target_link_libraries(DeskLink PRIVATE
     desklink_core
@@ -167,6 +178,9 @@ set(DESKLINK_TESTS
 
 foreach(TEST_NAME ${DESKLINK_TESTS})
     add_executable(${TEST_NAME} tests/${TEST_NAME}.cpp)
+    if(MSVC)
+        target_compile_options(${TEST_NAME} PRIVATE /W4 /utf-8 /EHsc /permissive-)
+    endif()
     target_link_libraries(${TEST_NAME} PRIVATE desklink_core)
     add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
 endforeach()

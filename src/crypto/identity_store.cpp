@@ -11,6 +11,7 @@
 #include "crypto/identity_store.h"
 #include "crypto/crypto_engine.h"
 #include "common/logger.h"
+#include "common/win_utils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -56,6 +57,31 @@ std::string utc_now_iso() {
     std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_val);
     return buf;
 }
+
+bool atomic_write_file(const std::string& target_path, const void* data, size_t len) {
+    const std::string tmp_path = target_path + ".tmp";
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        if (len > 0 && data) {
+            ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
+        }
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            DeleteFileW(utf8_to_wide(tmp_path).c_str());
+            return false;
+        }
+    }
+
+    const std::wstring wtmp = utf8_to_wide(tmp_path);
+    const std::wstring wdst = utf8_to_wide(target_path);
+    if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(wtmp.c_str());
+        return false;
+    }
+    return true;
+}
 } // namespace
 
 bool IdentityStore::init(const std::string& storage_dir) {
@@ -73,30 +99,59 @@ bool IdentityStore::init(const std::string& storage_dir) {
 }
 
 bool IdentityStore::load_or_create_local_identity() {
-    if (fs::exists(identity_path_)) {
+    std::error_code ec;
+    const bool exists = fs::exists(identity_path_, ec);
+    if (ec) {
+        log_error("IdentityStore: failed to query identity path '" + identity_path_ + "': " + ec.message());
+        return false;
+    }
+
+    if (exists) {
         std::ifstream ifs(identity_path_, std::ios::binary);
-        if (ifs) {
-            std::vector<uint8_t> enc((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            if (!enc.empty()) {
-                DATA_BLOB in_blob{static_cast<DWORD>(enc.size()), enc.data()};
-                DATA_BLOB out_blob{};
-                if (CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr, 0, &out_blob)) {
-                    if (out_blob.cbData > 8) {
-                        uint32_t priv_sz = 0, pub_sz = 0;
-                        std::memcpy(&priv_sz, out_blob.pbData, 4);
-                        std::memcpy(&pub_sz, out_blob.pbData + 4, 4);
-                        if (8ULL + priv_sz + pub_sz == out_blob.cbData) {
-                            local_priv_blob_.assign(out_blob.pbData + 8, out_blob.pbData + 8 + priv_sz);
-                            local_pub_blob_.assign(out_blob.pbData + 8 + priv_sz, out_blob.pbData + 8 + priv_sz + pub_sz);
-                            local_fingerprint_ = CryptoEngine::format_fingerprint(local_pub_blob_);
-                            LocalFree(out_blob.pbData);
-                            return true;
-                        }
+        if (!ifs) {
+            log_error("IdentityStore: existing identity file is unreadable; refusing to overwrite: " + identity_path_);
+            return false;
+        }
+        std::vector<uint8_t> enc((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+
+        DWORD unprotect_err = ERROR_SUCCESS;
+        if (!enc.empty()) {
+            DATA_BLOB in_blob{static_cast<DWORD>(enc.size()), enc.data()};
+            DATA_BLOB out_blob{};
+            if (CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr,
+                                   CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+                if (out_blob.cbData > 8) {
+                    uint32_t priv_sz = 0, pub_sz = 0;
+                    std::memcpy(&priv_sz, out_blob.pbData, 4);
+                    std::memcpy(&pub_sz, out_blob.pbData + 4, 4);
+                    if (8ULL + priv_sz + pub_sz == out_blob.cbData) {
+                        local_priv_blob_.assign(out_blob.pbData + 8, out_blob.pbData + 8 + priv_sz);
+                        local_pub_blob_.assign(out_blob.pbData + 8 + priv_sz, out_blob.pbData + 8 + priv_sz + pub_sz);
+                        local_fingerprint_ = CryptoEngine::format_fingerprint(local_pub_blob_);
+                        SecureZeroMemory(out_blob.pbData, out_blob.cbData);
+                        LocalFree(out_blob.pbData);
+                        return true;
                     }
-                    LocalFree(out_blob.pbData);
                 }
+                SecureZeroMemory(out_blob.pbData, out_blob.cbData);
+                LocalFree(out_blob.pbData);
+            } else {
+                unprotect_err = GetLastError();
             }
         }
+
+        // Preserve corrupt/unreadable-by-DPAPI identity file instead of silently overwriting it
+        const std::string bak_path = identity_path_ + ".corrupt.bak";
+        if (!MoveFileExW(utf8_to_wide(identity_path_).c_str(),
+                         utf8_to_wide(bak_path).c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            log_error("IdentityStore: CryptUnprotectData failed (err=" + std::to_string(unprotect_err) +
+                      ") and backup to '" + bak_path + "' failed; refusing to overwrite");
+            return false;
+        }
+        log_error("IdentityStore: CryptUnprotectData failed (err=" + std::to_string(unprotect_err) +
+                  ") for existing identity; backed up to '" + bak_path + "' before regenerating");
     }
 
     if (!CryptoEngine::generate_ecdsa_keypair(local_priv_blob_, local_pub_blob_)) {
@@ -117,14 +172,14 @@ bool IdentityStore::load_or_create_local_identity() {
     DATA_BLOB out_blob{};
     if (CryptProtectData(&in_blob, L"DeskLink Identity Key", nullptr, nullptr, nullptr,
                          CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
-        std::ofstream ofs(identity_path_, std::ios::binary | std::ios::trunc);
-        if (ofs) {
-            ofs.write(reinterpret_cast<const char*>(out_blob.pbData), static_cast<std::streamsize>(out_blob.cbData));
+        if (!atomic_write_file(identity_path_, out_blob.pbData, out_blob.cbData)) {
+            log_warn("IdentityStore: failed to persist protected identity file atomically");
         }
         LocalFree(out_blob.pbData);
     } else {
         log_warn("IdentityStore: CryptProtectData failed, identity kept in memory only");
     }
+    SecureZeroMemory(raw.data(), raw.size());
     return true;
 }
 
@@ -166,10 +221,8 @@ bool IdentityStore::save_trusted_peers() const {
                 {"trusted_at", rec.trusted_at}
             });
         }
-        std::ofstream ofs(trusted_path_, std::ios::trunc);
-        if (!ofs) return false;
-        ofs << arr.dump(2);
-        return true;
+        const std::string payload = arr.dump(2);
+        return atomic_write_file(trusted_path_, payload.data(), payload.size());
     } catch (...) {
         return false;
     }

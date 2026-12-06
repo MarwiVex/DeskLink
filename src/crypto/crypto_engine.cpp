@@ -21,18 +21,40 @@ namespace desklink {
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
 #endif
 
-bool ReplayWindow::check_and_update(uint64_t seq, bool allow_out_of_order) {
+bool ReplayWindow::would_accept(uint64_t seq, bool allow_out_of_order) const {
     if (!initialized_) {
-        initialized_ = true;
-        max_seq_ = seq;
-        bitmap_ = 1ULL;
         return true;
     }
 
     if (!allow_out_of_order) {
-        if (seq <= max_seq_) return false;
-        max_seq_ = seq;
+        return seq > max_seq_;
+    }
+
+    if (seq > max_seq_) {
         return true;
+    }
+
+    const uint64_t diff = max_seq_ - seq;
+    if (diff >= 64) {
+        return false;
+    }
+    const uint64_t bit = 1ULL << diff;
+    return (bitmap_ & bit) == 0;
+}
+
+void ReplayWindow::commit(uint64_t seq, bool allow_out_of_order) {
+    if (!initialized_) {
+        initialized_ = true;
+        max_seq_ = seq;
+        bitmap_ = 1ULL;
+        return;
+    }
+
+    if (!allow_out_of_order) {
+        if (seq > max_seq_) {
+            max_seq_ = seq;
+        }
+        return;
     }
 
     if (seq > max_seq_) {
@@ -43,18 +65,20 @@ bool ReplayWindow::check_and_update(uint64_t seq, bool allow_out_of_order) {
             bitmap_ = (bitmap_ << shift) | 1ULL;
         }
         max_seq_ = seq;
-        return true;
+        return;
     }
 
     const uint64_t diff = max_seq_ - seq;
-    if (diff >= 64) {
+    if (diff < 64) {
+        bitmap_ |= (1ULL << diff);
+    }
+}
+
+bool ReplayWindow::check_and_update(uint64_t seq, bool allow_out_of_order) {
+    if (!would_accept(seq, allow_out_of_order)) {
         return false;
     }
-    const uint64_t bit = 1ULL << diff;
-    if ((bitmap_ & bit) != 0) {
-        return false;
-    }
-    bitmap_ |= bit;
+    commit(seq, allow_out_of_order);
     return true;
 }
 
@@ -407,7 +431,7 @@ void PeerCipher::cleanup() {
         BCryptCloseAlgorithmProvider(static_cast<BCRYPT_ALG_HANDLE>(alg_handle_), 0);
         alg_handle_ = nullptr;
     }
-    ready_ = false;
+    ready_.store(false, std::memory_order_release);
 }
 
 bool PeerCipher::init(const SessionKeys& keys) {
@@ -447,12 +471,12 @@ bool PeerCipher::init(const SessionKeys& keys) {
     rx_salt_ = keys.rx_salt;
     udp_replay_.reset();
     tcp_replay_.reset();
-    ready_ = true;
+    ready_.store(true, std::memory_order_release);
     return true;
 }
 
 bool PeerCipher::is_ready() const {
-    return ready_;
+    return ready_.load(std::memory_order_acquire);
 }
 
 bool PeerCipher::encrypt(uint64_t seq,
@@ -460,7 +484,7 @@ bool PeerCipher::encrypt(uint64_t seq,
                          const uint8_t* plaintext, size_t plain_len,
                          std::vector<uint8_t>& out_packet) {
     std::lock_guard<std::mutex> lock(tx_mutex_);
-    if (!ready_ || !tx_key_handle_) return false;
+    if (!ready_.load(std::memory_order_acquire) || !tx_key_handle_) return false;
 
     std::array<uint8_t, kGcmNonceSize> nonce{};
     std::memcpy(nonce.data(), tx_salt_.data(), 4);
@@ -496,14 +520,20 @@ bool PeerCipher::decrypt(const uint8_t* packet, size_t packet_len,
                          uint64_t& out_seq,
                          std::vector<uint8_t>& out_plaintext) {
     std::lock_guard<std::mutex> lock(rx_mutex_);
-    if (!ready_ || !rx_key_handle_) return false;
+    if (!ready_.load(std::memory_order_acquire) || !rx_key_handle_) return false;
     if (packet_len < sizeof(uint64_t) + kGcmTagSize) return false;
 
     uint64_t seq = 0;
     std::memcpy(&seq, packet, sizeof(seq));
 
+    // Enforce plane bit separation: bit 63 set for UDP (out-of-order), clear for TCP (ordered)
+    const bool is_udp_plane = (seq & (1ULL << 63)) != 0;
+    if (allow_out_of_order != is_udp_plane) {
+        return false;
+    }
+
     ReplayWindow& rw = allow_out_of_order ? udp_replay_ : tcp_replay_;
-    if (!rw.check_and_update(seq, allow_out_of_order)) {
+    if (!rw.would_accept(seq, allow_out_of_order)) {
         return false;
     }
 
@@ -533,8 +563,11 @@ bool PeerCipher::decrypt(const uint8_t* packet, size_t packet_len,
         &auth_info, nullptr, 0,
         out_plaintext.data(), static_cast<ULONG>(cipher_len), &out_bytes, 0);
     if (!NT_SUCCESS(st)) {
+        out_plaintext.clear();
         return false;
     }
+
+    rw.commit(seq, allow_out_of_order);
     out_seq = seq;
     return true;
 }

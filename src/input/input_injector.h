@@ -77,6 +77,7 @@ private:
 
     InputStateTracker tracker_;
     std::atomic<bool> running_{false};
+    std::atomic<uint64_t> release_gen_{0};
     std::mutex mutex_;
     std::condition_variable cv_;
     std::queue<InjectCommand> queue_;

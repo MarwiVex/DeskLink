@@ -93,7 +93,24 @@ int main() {
     CHECK(deserialize(cp_bytes.data(), cp_bytes.size(), cp_out));
     CHECK(cp_out.format == ClipboardFormatType::PngImage && cp_out.data == cp.data);
 
-    // 5. Truncated/corrupt frame rejection
+    // 5. KeyEventMsg Unicode (VK_PACKET), trailing bytes, and invalid enum rejection
+    KeyEventMsg ke_uni{0xE7 /* VK_PACKET */, 0, true, false, 0x00F1 /* 'ñ' */};
+    const auto ke_uni_bytes = serialize(ke_uni);
+    KeyEventMsg ke_uni_out;
+    CHECK(deserialize(ke_uni_bytes.data(), ke_uni_bytes.size(), ke_uni_out));
+    CHECK(ke_uni_out.vk_code == 0xE7 && ke_uni_out.unicode_char == 0x00F1);
+
+    // Trailing garbage rejected
+    auto bad_trailing = ke_uni_bytes;
+    bad_trailing.push_back(0xFF);
+    CHECK(!deserialize(bad_trailing.data(), bad_trailing.size(), ke_uni_out));
+
+    // Invalid AudioCodecType enum rejected
+    auto bad_audio = af_bytes;
+    bad_audio[3] = 99;
+    CHECK(!deserialize(bad_audio.data(), bad_audio.size(), af_out));
+
+    // 6. Truncated/corrupt frame rejection
     CHECK(!deserialize(af_bytes.data(), 4, af_out));
 
     std::cout << "test_protocol PASSED\n";

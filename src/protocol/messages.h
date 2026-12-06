@@ -114,6 +114,7 @@ struct KeyEventMsg {
     uint16_t scan_code = 0;
     bool down = false;
     bool extended = false;
+    uint32_t unicode_char = 0; // Set when vk_code == VK_PACKET (IME / Unicode)
 };
 
 struct LockKeysStateMsg {

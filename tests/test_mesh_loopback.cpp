@@ -128,12 +128,13 @@ int main() {
     CHECK(!store_a.trusted_peers().empty());
     CHECK(!store_b.trusted_peers().empty());
 
-    // Phase 2: Reconnect over Dual-Stack IPv6 "::1" using TOFU ECDSA signature (different PIN allowed once trusted)
+    // Phase 2: Reconnect over Dual-Stack IPv6 "::1" using TOFU ECDSA signature + Bulk challenge-response (different PIN allowed once trusted)
     {
         cfg_a.pairing_pin = "111111";
         cfg_b.pairing_pin = "222222";
         std::atomic<bool> tofu_conn_a{false}, tofu_conn_b{false};
         std::atomic<bool> tofu_flag_a{false};
+        std::atomic<bool> got_phase2_rt{false}, got_phase2_ctrl{false}, got_phase2_bulk{false};
 
         PeerManager pm_a2, pm_b2;
         CHECK(pm_a2.start(
@@ -150,9 +151,28 @@ int main() {
 
         CHECK(pm_b2.start(
             cfg_b, {{1, "M2", 0, 0, 2560, 1440, 144, true}}, &store_b,
-            [](const PeerId&, MsgType, const std::vector<uint8_t>&) {},
-            [](const PeerId&, MsgType, const std::vector<uint8_t>&) {},
-            [](const PeerId&, MsgType, const std::vector<uint8_t>&) {},
+            [&](const PeerId&, MsgType mt, const std::vector<uint8_t>& f) {
+                if (mt == MsgType::MouseMoveAbs) {
+                    MouseMoveAbsMsg m;
+                    if (deserialize(f.data(), f.size(), m) && m.seq == 888) got_phase2_rt = true;
+                }
+            },
+            [&](const PeerId&, MsgType mt, const std::vector<uint8_t>& f) {
+                if (mt == MsgType::KeyEvent) {
+                    KeyEventMsg k;
+                    if (deserialize(f.data(), f.size(), k) && k.vk_code == 'Q') got_phase2_ctrl = true;
+                }
+            },
+            [&](const PeerId&, MsgType mt, const std::vector<uint8_t>& f) {
+                if (mt == MsgType::ClipboardPayload) {
+                    ClipboardPayloadMsg c;
+                    if (deserialize(f.data(), f.size(), c) &&
+                        c.format == ClipboardFormatType::TextUtf8 &&
+                        std::string(c.data.begin(), c.data.end()) == "Phase2BulkOK") {
+                        got_phase2_bulk = true;
+                    }
+                }
+            },
             [&](const PeerId&, const PeerRuntimeInfo& info) {
                 if (info.state == PeerConnectionState::Connected) tofu_conn_b = true;
             }));
@@ -163,6 +183,27 @@ int main() {
         }
         CHECK(tofu_conn_a && tofu_conn_b);
         CHECK(tofu_flag_a);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+        MouseMoveAbsMsg mv2{888, 0.25f, 0.75f, 640, 1080, true, 54321};
+        CHECK(pm_a2.send_realtime(cfg_b.local_peer_id, serialize(mv2)));
+
+        KeyEventMsg ke2{'Q', 0x10, true, false};
+        CHECK(pm_a2.send_control(cfg_b.local_peer_id, serialize(ke2)));
+
+        ClipboardPayloadMsg cp2;
+        cp2.hash_prefix = 1001;
+        cp2.format = ClipboardFormatType::TextUtf8;
+        const std::string s2 = "Phase2BulkOK";
+        cp2.data.assign(s2.begin(), s2.end());
+        CHECK(pm_a2.send_bulk(cfg_b.local_peer_id, serialize(cp2)));
+
+        for (int i = 0; i < 60 && !(got_phase2_rt && got_phase2_ctrl && got_phase2_bulk); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(got_phase2_rt);
+        CHECK(got_phase2_ctrl);
+        CHECK(got_phase2_bulk);
 
         pm_a2.stop();
         pm_b2.stop();

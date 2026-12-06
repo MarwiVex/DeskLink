@@ -17,6 +17,7 @@
 #include "common/logger.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -97,66 +98,253 @@ WAVEFORMATEXTENSIBLE make_stereo_pcm_fmt(uint32_t sample_rate, uint16_t bits_per
     return wf;
 }
 
-void convert_to_stereo_target(const uint8_t* src_bytes,
-                              UINT32 num_frames,
-                              const WAVEFORMATEX* fmt,
-                              uint32_t target_rate,
-                              std::vector<float>& out_stereo) {
-    if (num_frames == 0 || !fmt) return;
+void unpack_raw_to_float(const uint8_t* src_bytes,
+                         UINT32 num_frames,
+                         const WAVEFORMATEX* fmt,
+                         std::vector<float>& out_float) {
     const uint16_t ch = std::max<uint16_t>(1, fmt->nChannels);
+    const size_t total = static_cast<size_t>(num_frames) * ch;
+    out_float.resize(total);
+
+    const bool is_ext = (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE);
     const bool is_float = (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
-                          (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
-                           reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+                          (is_ext && reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
 
-    std::vector<float> tmp_stereo(num_frames * 2);
-    for (UINT32 i = 0; i < num_frames; ++i) {
-        float l = 0.0f, r = 0.0f;
-        if (is_float && fmt->wBitsPerSample == 32) {
-            const float* f = reinterpret_cast<const float*>(src_bytes) + i * ch;
-            l = f[0];
-            r = (ch >= 2) ? f[1] : f[0];
-        } else if (!is_float && fmt->wBitsPerSample == 32) {
-            // 24-in-32 or 32-bit PCM
-            const int32_t* s = reinterpret_cast<const int32_t*>(src_bytes) + i * ch;
-            l = static_cast<float>(static_cast<double>(s[0]) / 2147483648.0);
-            r = (ch >= 2) ? static_cast<float>(static_cast<double>(s[1]) / 2147483648.0) : l;
-        } else if (!is_float && fmt->wBitsPerSample == 24) {
-            const uint8_t* b = src_bytes + i * ch * 3;
-            auto read24 = [](const uint8_t* p) -> float {
-                int32_t v = static_cast<int32_t>(p[0]) | (static_cast<int32_t>(p[1]) << 8) | (static_cast<int32_t>(p[2]) << 16);
-                if (v & 0x800000) v |= static_cast<int32_t>(0xFF000000);
-                return static_cast<float>(static_cast<double>(v) / 8388608.0);
-            };
-            l = read24(b);
-            r = (ch >= 2) ? read24(b + 3) : l;
-        } else if (fmt->wBitsPerSample == 16) {
-            const int16_t* s = reinterpret_cast<const int16_t*>(src_bytes) + i * ch;
-            l = static_cast<float>(s[0]) / 32768.0f;
-            r = (ch >= 2) ? (static_cast<float>(s[1]) / 32768.0f) : l;
+    if (is_float && fmt->wBitsPerSample == 32) {
+        std::memcpy(out_float.data(), src_bytes, total * sizeof(float));
+    } else if (!is_float && fmt->wBitsPerSample == 32) {
+        const uint16_t valid_bits = is_ext
+            ? std::clamp<uint16_t>(reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt)->Samples.wValidBitsPerSample, 1, 32)
+            : 32;
+        const uint32_t mask = (valid_bits < 32) ? (~((1u << (32 - valid_bits)) - 1u)) : 0xFFFFFFFFu;
+        for (size_t i = 0; i < total; ++i) {
+            int32_t raw = 0;
+            std::memcpy(&raw, src_bytes + i * sizeof(int32_t), sizeof(int32_t));
+            const int32_t masked = static_cast<int32_t>(static_cast<uint32_t>(raw) & mask);
+            out_float[i] = static_cast<float>(static_cast<double>(masked) / 2147483648.0);
         }
-        tmp_stereo[i * 2] = l;
-        tmp_stereo[i * 2 + 1] = r;
-    }
-
-    if (fmt->nSamplesPerSec == target_rate) {
-        out_stereo.insert(out_stereo.end(), tmp_stereo.begin(), tmp_stereo.end());
-        return;
-    }
-
-    const double ratio = static_cast<double>(fmt->nSamplesPerSec) / static_cast<double>(target_rate);
-    const size_t out_frames = static_cast<size_t>(std::floor(static_cast<double>(num_frames) / ratio));
-    const size_t old_sz = out_stereo.size();
-    out_stereo.resize(old_sz + out_frames * 2);
-    for (size_t i = 0; i < out_frames; ++i) {
-        const double src_pos = static_cast<double>(i) * ratio;
-        const size_t idx0 = std::min<size_t>(static_cast<size_t>(src_pos), num_frames - 1);
-        const size_t idx1 = std::min<size_t>(idx0 + 1, num_frames - 1);
-        const float frac = static_cast<float>(src_pos - static_cast<double>(idx0));
-        out_stereo[old_sz + i * 2] = tmp_stereo[idx0 * 2] + (tmp_stereo[idx1 * 2] - tmp_stereo[idx0 * 2]) * frac;
-        out_stereo[old_sz + i * 2 + 1] = tmp_stereo[idx0 * 2 + 1] + (tmp_stereo[idx1 * 2 + 1] - tmp_stereo[idx0 * 2 + 1]) * frac;
+    } else if (!is_float && fmt->wBitsPerSample == 24) {
+        for (size_t i = 0; i < total; ++i) {
+            const uint8_t* p = src_bytes + i * 3;
+            int32_t v = static_cast<int32_t>(p[0]) |
+                        (static_cast<int32_t>(p[1]) << 8) |
+                        (static_cast<int32_t>(p[2]) << 16);
+            if (v & 0x800000) v |= static_cast<int32_t>(0xFF000000);
+            out_float[i] = static_cast<float>(static_cast<double>(v) / 8388608.0);
+        }
+    } else if (!is_float && fmt->wBitsPerSample == 16) {
+        for (size_t i = 0; i < total; ++i) {
+            int16_t s = 0;
+            std::memcpy(&s, src_bytes + i * sizeof(int16_t), sizeof(int16_t));
+            out_float[i] = static_cast<float>(s) / 32768.0f;
+        }
+    } else {
+        std::fill(out_float.begin(), out_float.end(), 0.0f);
     }
 }
 } // namespace
+
+StereoResampler::StereoResampler() {
+    buf_.reserve(16384);
+}
+
+void StereoResampler::reset() {
+    buf_.clear();
+    phase_ = 1.0;
+    seeded_ = false;
+    last_src_rate_ = 0;
+    last_dst_rate_ = 0;
+}
+
+size_t StereoResampler::required_input_frames(size_t out_frames, uint32_t src_rate, uint32_t dst_rate) const {
+    if (out_frames == 0 || src_rate == 0 || dst_rate == 0) return 0;
+    if (src_rate == dst_rate) return out_frames;
+    const double step = static_cast<double>(src_rate) / static_cast<double>(dst_rate);
+    const bool same_rates = (last_src_rate_ == src_rate && last_dst_rate_ == dst_rate);
+    const double start_phase = (same_rates && seeded_) ? phase_ : 1.0;
+    const size_t cur_frames = (same_rates && seeded_) ? (buf_.size() / 2) : 1;
+    const double last_phase = start_phase + static_cast<double>(out_frames - 1) * step;
+    const size_t needed_total = static_cast<size_t>(std::floor(last_phase)) + 3;
+    return (needed_total > cur_frames) ? (needed_total - cur_frames) : 0;
+}
+
+void StereoResampler::run_cubic_loop(uint32_t src_rate, uint32_t dst_rate, std::vector<float>& out_stereo) {
+    const size_t total_frames = buf_.size() / 2;
+    const double step = static_cast<double>(src_rate) / static_cast<double>(dst_rate);
+
+    while (true) {
+        const size_t k = static_cast<size_t>(std::floor(phase_));
+        if (k + 2 >= total_frames) break;
+        const float t = static_cast<float>(phase_ - static_cast<double>(k));
+        for (int c = 0; c < 2; ++c) {
+            const float p0 = buf_[(k - 1) * 2 + c];
+            const float p1 = buf_[k * 2 + c];
+            const float p2 = buf_[(k + 1) * 2 + c];
+            const float p3 = buf_[(k + 2) * 2 + c];
+            const float a0 = -0.5f * p0 + 1.5f * p1 - 1.5f * p2 + 0.5f * p3;
+            const float a1 = p0 - 2.5f * p1 + 2.0f * p2 - 0.5f * p3;
+            const float a2 = -0.5f * p0 + 0.5f * p2;
+            const float a3 = p1;
+            out_stereo.push_back(((a0 * t + a1) * t + a2) * t + a3);
+        }
+        phase_ += step;
+    }
+
+    const size_t k_next = static_cast<size_t>(std::floor(phase_));
+    const size_t discard = (k_next > 1) ? (k_next - 1) : 0;
+    if (discard > 0 && discard <= total_frames) {
+        const size_t rem_samples = (total_frames - discard) * 2;
+        if (rem_samples > 0) {
+            std::memmove(buf_.data(), buf_.data() + discard * 2, rem_samples * sizeof(float));
+        }
+        buf_.resize(rem_samples);
+        phase_ -= static_cast<double>(discard);
+    }
+}
+
+void StereoResampler::process(const float* interleaved_stereo,
+                              size_t in_frames,
+                              uint32_t src_rate,
+                              uint32_t dst_rate,
+                              std::vector<float>& out_stereo) {
+    if (src_rate == 0 || dst_rate == 0) return;
+    if (in_frames == 0) {
+        if (seeded_ && src_rate != dst_rate && last_src_rate_ == src_rate && last_dst_rate_ == dst_rate) {
+            run_cubic_loop(src_rate, dst_rate, out_stereo);
+        }
+        return;
+    }
+    if (!interleaved_stereo) return;
+    if (last_src_rate_ != src_rate || last_dst_rate_ != dst_rate) {
+        reset();
+        last_src_rate_ = src_rate;
+        last_dst_rate_ = dst_rate;
+    }
+    if (src_rate == dst_rate) {
+        out_stereo.insert(out_stereo.end(), interleaved_stereo, interleaved_stereo + in_frames * 2);
+        return;
+    }
+    if (!seeded_) {
+        buf_.assign(2, 0.0f);
+        phase_ = 1.0;
+        seeded_ = true;
+    }
+    buf_.insert(buf_.end(), interleaved_stereo, interleaved_stereo + in_frames * 2);
+    run_cubic_loop(src_rate, dst_rate, out_stereo);
+}
+
+void StereoResampler::process_silence(size_t in_frames,
+                                      uint32_t src_rate,
+                                      uint32_t dst_rate,
+                                      std::vector<float>& out_stereo) {
+    if (in_frames == 0 || src_rate == 0 || dst_rate == 0) return;
+    if (last_src_rate_ != src_rate || last_dst_rate_ != dst_rate) {
+        reset();
+        last_src_rate_ = src_rate;
+        last_dst_rate_ = dst_rate;
+    }
+    if (src_rate == dst_rate) {
+        out_stereo.insert(out_stereo.end(), in_frames * 2, 0.0f);
+        return;
+    }
+    if (!seeded_) {
+        buf_.assign(2, 0.0f);
+        phase_ = 1.0;
+        seeded_ = true;
+    }
+    buf_.insert(buf_.end(), in_frames * 2, 0.0f);
+    run_cubic_loop(src_rate, dst_rate, out_stereo);
+}
+
+void AudioCapture::downmix_to_stereo(const float* interleaved_src,
+                                     size_t num_frames,
+                                     uint16_t src_channels,
+                                     uint32_t channel_mask,
+                                     std::vector<float>& out_stereo) {
+    out_stereo.resize(num_frames * 2);
+    if (!interleaved_src || num_frames == 0 || src_channels == 0) {
+        std::fill(out_stereo.begin(), out_stereo.end(), 0.0f);
+        return;
+    }
+
+    if (src_channels == 1) {
+        for (size_t i = 0; i < num_frames; ++i) {
+            const float m = interleaved_src[i];
+            out_stereo[i * 2] = m;
+            out_stereo[i * 2 + 1] = m;
+        }
+        return;
+    }
+
+    if (src_channels == 2) {
+        std::memcpy(out_stereo.data(), interleaved_src, num_frames * 2 * sizeof(float));
+        return;
+    }
+
+    constexpr float kInvSqrt2 = 0.70710678f;
+    // Map up to 16 channels to left/right weights according to channel_mask (or standard layout)
+    std::array<float, 16> wl{};
+    std::array<float, 16> wr{};
+    const uint16_t capped_ch = std::min<uint16_t>(src_channels, 16);
+
+    if (channel_mask != 0) {
+        uint16_t idx = 0;
+        for (uint32_t bit = 0; bit < 32 && idx < capped_ch; ++bit) {
+            const uint32_t flag = (1u << bit);
+            if ((channel_mask & flag) == 0) continue;
+            switch (flag) {
+                case SPEAKER_FRONT_LEFT:
+                    wl[idx] = 1.0f; break;
+                case SPEAKER_FRONT_RIGHT:
+                    wr[idx] = 1.0f; break;
+                case SPEAKER_FRONT_CENTER:
+                    wl[idx] = kInvSqrt2; wr[idx] = kInvSqrt2; break;
+                case SPEAKER_LOW_FREQUENCY:
+                    break; // Exclude LFE from stereo mix
+                case SPEAKER_BACK_LEFT:
+                case SPEAKER_SIDE_LEFT:
+                case SPEAKER_FRONT_LEFT_OF_CENTER:
+                    wl[idx] = kInvSqrt2; break;
+                case SPEAKER_BACK_RIGHT:
+                case SPEAKER_SIDE_RIGHT:
+                case SPEAKER_FRONT_RIGHT_OF_CENTER:
+                    wr[idx] = kInvSqrt2; break;
+                case SPEAKER_BACK_CENTER:
+                    wl[idx] = 0.5f; wr[idx] = 0.5f; break;
+                default:
+                    break;
+            }
+            ++idx;
+        }
+    } else {
+        // Positional fallback (Quad=4, 5.1=6, 7.1=8, etc.)
+        wl[0] = 1.0f;
+        wr[1] = 1.0f;
+        if (src_channels == 4) {
+            wl[2] = kInvSqrt2; // BL
+            wr[3] = kInvSqrt2; // BR
+        } else {
+            if (capped_ch >= 3) { wl[2] = kInvSqrt2; wr[2] = kInvSqrt2; } // FC
+            // ch 3 is LFE
+            if (capped_ch >= 5) wl[4] = kInvSqrt2; // BL
+            if (capped_ch >= 6) wr[5] = kInvSqrt2; // BR
+            if (capped_ch >= 7) wl[6] = kInvSqrt2; // SL
+            if (capped_ch >= 8) wr[7] = kInvSqrt2; // SR
+        }
+    }
+
+    for (size_t i = 0; i < num_frames; ++i) {
+        const float* frame = interleaved_src + i * src_channels;
+        float l = 0.0f;
+        float r = 0.0f;
+        for (uint16_t c = 0; c < capped_ch; ++c) {
+            l += frame[c] * wl[c];
+            r += frame[c] * wr[c];
+        }
+        out_stereo[i * 2] = std::clamp(l, -1.0f, 1.0f);
+        out_stereo[i * 2 + 1] = std::clamp(r, -1.0f, 1.0f);
+    }
+}
 
 AudioCapture::~AudioCapture() {
     stop();
@@ -174,7 +362,9 @@ bool AudioCapture::start(AudioCaptureSource source,
     source_ = source;
     target_pid_ = target_pid;
     exclude_pid_ = exclude_pid;
-    target_sample_rate_.store(target_sample_rate == 96000 ? 96000 : 48000, std::memory_order_relaxed);
+    const uint32_t rate = (target_sample_rate == 96000) ? 96000 : 48000;
+    target_sample_rate_.store(rate, std::memory_order_relaxed);
+    actual_sample_rate_.store(rate, std::memory_order_release);
     target_bit_depth_.store(target_bit_depth == 24 ? 24 : 16, std::memory_order_relaxed);
     exclusive_mode_ = exclusive_mode;
     frame_us_.store(frame_us, std::memory_order_relaxed);
@@ -218,7 +408,7 @@ void AudioCapture::capture_thread_proc() {
     IMMDevice* device = nullptr;
     WAVEFORMATEX* mix_fmt = nullptr;
     WAVEFORMATEXTENSIBLE proc_fmt = make_stereo_float_fmt(t_rate);
-    WAVEFORMATEXTENSIBLE excl_fmt = make_stereo_pcm_fmt(t_rate, t_bits == 24 ? 32 : 16, t_bits == 24 ? 24 : 16);
+    WAVEFORMATEXTENSIBLE chosen_excl_fmt{};
     bool owns_mix_fmt = false;
 
     HRESULT hr = S_OK;
@@ -274,38 +464,69 @@ void AudioCapture::capture_thread_proc() {
 
     IAudioCaptureClient* cap = nullptr;
     HANDLE audio_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    bool using_exclusive = false;
 
     if (client && mix_fmt && audio_event) {
         bool initialized = false;
         // Exclusive mode is supported for Microphone capture (Loopback requires Shared mode in WASAPI)
         if (exclusive_mode_ && source_ == AudioCaptureSource::Microphone && device) {
-            REFERENCE_TIME def_period = 0, min_period = 0;
-            client->GetDevicePeriod(&def_period, &min_period);
-            if (def_period == 0) def_period = 100000;
-            hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    def_period, def_period, &excl_fmt.Format, nullptr);
-            if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
-                UINT32 frames = 0;
-                client->GetBufferSize(&frames);
-                client->Release();
-                client = nullptr;
-                device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
-                if (client) {
-                    const REFERENCE_TIME aligned_hns = static_cast<REFERENCE_TIME>(
-                        (10000000.0 * frames / excl_fmt.Format.nSamplesPerSec) + 0.5);
-                    hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                            aligned_hns, aligned_hns, &excl_fmt.Format, nullptr);
+            const std::array<WAVEFORMATEXTENSIBLE, 4> candidates = (t_bits == 24)
+                ? std::array<WAVEFORMATEXTENSIBLE, 4>{
+                    make_stereo_pcm_fmt(t_rate, 32, 24),
+                    make_stereo_pcm_fmt(t_rate, 24, 24),
+                    make_stereo_float_fmt(t_rate),
+                    make_stereo_pcm_fmt(t_rate, 16, 16)
+                }
+                : std::array<WAVEFORMATEXTENSIBLE, 4>{
+                    make_stereo_pcm_fmt(t_rate, 16, 16),
+                    make_stereo_pcm_fmt(t_rate, 32, 24),
+                    make_stereo_pcm_fmt(t_rate, 24, 24),
+                    make_stereo_float_fmt(t_rate)
+                };
+
+            bool found_excl_fmt = false;
+            for (const auto& cand : candidates) {
+                if (client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &cand.Format, nullptr) == S_OK) {
+                    chosen_excl_fmt = cand;
+                    found_excl_fmt = true;
+                    break;
                 }
             }
-            if (SUCCEEDED(hr) && client) {
-                if (owns_mix_fmt && mix_fmt) { CoTaskMemFree(mix_fmt); owns_mix_fmt = false; }
-                mix_fmt = &excl_fmt.Format;
-                initialized = true;
-                log_info("AudioCapture: WASAPI Exclusive mode active");
+
+            if (found_excl_fmt) {
+                REFERENCE_TIME def_period = 0, min_period = 0;
+                client->GetDevicePeriod(&def_period, &min_period);
+                REFERENCE_TIME req_period = (min_period > 0) ? min_period : (def_period > 0 ? def_period : 100000);
+                hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                        req_period, req_period, &chosen_excl_fmt.Format, nullptr);
+                if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+                    UINT32 frames = 0;
+                    client->GetBufferSize(&frames);
+                    client->Release();
+                    client = nullptr;
+                    device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+                    if (client) {
+                        const REFERENCE_TIME aligned_hns = static_cast<REFERENCE_TIME>(
+                            (10000000.0 * frames / chosen_excl_fmt.Format.nSamplesPerSec) + 0.5);
+                        hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                                aligned_hns, aligned_hns, &chosen_excl_fmt.Format, nullptr);
+                    }
+                }
+                if (SUCCEEDED(hr) && client) {
+                    if (owns_mix_fmt && mix_fmt) { CoTaskMemFree(mix_fmt); owns_mix_fmt = false; }
+                    mix_fmt = &chosen_excl_fmt.Format;
+                    initialized = true;
+                    using_exclusive = true;
+                    log_info("AudioCapture: WASAPI Exclusive mode active (" +
+                             std::to_string(chosen_excl_fmt.Format.nSamplesPerSec) + " Hz, " +
+                             std::to_string(chosen_excl_fmt.Samples.wValidBitsPerSample) + "-bit)");
+                } else {
+                    log_warn("AudioCapture: Exclusive Initialize failed, falling back to Shared mode");
+                    if (client) { client->Release(); client = nullptr; }
+                    device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+                }
             } else {
-                log_warn("AudioCapture: Exclusive mode unsupported by endpoint, falling back to Shared mode");
-                if (client) { client->Release(); client = nullptr; }
-                device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+                log_warn("AudioCapture: Exclusive format unsupported by endpoint, falling back to Shared mode");
             }
         }
 
@@ -326,13 +547,27 @@ void AudioCapture::capture_thread_proc() {
     }
 
     if (SUCCEEDED(hr) && cap && mix_fmt) {
+        actual_sample_rate_.store(t_rate, std::memory_order_release);
+
+        const uint32_t channel_mask = (mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE)
+            ? reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix_fmt)->dwChannelMask
+            : 0u;
+
+        StereoResampler resampler;
+        std::vector<float> tmp_src;
+        std::vector<float> tmp_stereo;
         std::vector<float> accum;
-        accum.reserve(8192);
+        tmp_src.reserve(8192);
+        tmp_stereo.reserve(4096);
+        accum.reserve(16384);
+        size_t accum_offset = 0;
+
         HANDLE waits[2] = {static_cast<HANDLE>(stop_event_), audio_event};
 
         while (running_.load(std::memory_order_acquire)) {
             const DWORD w = WaitForMultipleObjects(2, waits, FALSE, 20);
             if (w == WAIT_OBJECT_0 || !running_.load(std::memory_order_acquire)) break;
+            if (using_exclusive && w != WAIT_OBJECT_0 + 1) continue;
 
             UINT32 packet_len = 0;
             while (SUCCEEDED(cap->GetNextPacketSize(&packet_len)) && packet_len > 0) {
@@ -344,10 +579,12 @@ void AudioCapture::capture_thread_proc() {
                 }
 
                 if ((pkt_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data) {
-                    // Emit zero frames so VAD/DTX handles hold window & comfort noise cleanly
-                    accum.insert(accum.end(), static_cast<size_t>(frames) * kAudioChannels, 0.0f);
+                    // Feed silence through stateful resampler so t_rate frame count & phase remain continuous
+                    resampler.process_silence(frames, mix_fmt->nSamplesPerSec, t_rate, accum);
                 } else {
-                    convert_to_stereo_target(data, frames, mix_fmt, t_rate, accum);
+                    unpack_raw_to_float(data, frames, mix_fmt, tmp_src);
+                    downmix_to_stereo(tmp_src.data(), frames, mix_fmt->nChannels, channel_mask, tmp_stereo);
+                    resampler.process(tmp_stereo.data(), frames, mix_fmt->nSamplesPerSec, t_rate, accum);
                 }
                 cap->ReleaseBuffer(frames);
 
@@ -355,11 +592,19 @@ void AudioCapture::capture_thread_proc() {
                 const uint16_t chunk_frames = static_cast<uint16_t>((t_rate * fus) / 1'000'000ULL);
                 const size_t chunk_samples = static_cast<size_t>(chunk_frames) * kAudioChannels;
 
-                while (accum.size() >= chunk_samples && chunk_samples > 0) {
+                while (chunk_samples > 0 && (accum.size() - accum_offset) >= chunk_samples) {
                     if (on_frame_) {
-                        on_frame_(accum.data(), chunk_frames);
+                        on_frame_(accum.data() + accum_offset, chunk_frames);
                     }
-                    accum.erase(accum.begin(), accum.begin() + static_cast<std::ptrdiff_t>(chunk_samples));
+                    accum_offset += chunk_samples;
+                }
+                if (accum_offset > 0) {
+                    const size_t rem = accum.size() - accum_offset;
+                    if (rem > 0) {
+                        std::memmove(accum.data(), accum.data() + accum_offset, rem * sizeof(float));
+                    }
+                    accum.resize(rem);
+                    accum_offset = 0;
                 }
             }
         }

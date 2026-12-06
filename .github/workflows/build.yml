@@ -3,6 +3,7 @@ name: Build & Test (Windows)
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
 
@@ -14,6 +15,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Cache FetchContent Dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: ${{ runner.os }}-deps-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-deps-
+
       - name: Configure CMake
         run: cmake -B build -G "Visual Studio 17 2022" -A x64
 
@@ -21,10 +30,19 @@ jobs:
         run: cmake --build build --config Release --parallel
 
       - name: Run CTest
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release --output-on-failure -V
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "build/Release/DeskLink.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  DeskLink.exe" | Out-File -FilePath "build/Release/SHA256SUMS.txt" -Encoding utf8NoBOM
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: DeskLink-win64
-          path: build/Release/DeskLink.exe
+          path: |
+            build/Release/DeskLink.exe
+            build/Release/SHA256SUMS.txt
+          if-no-files-found: error

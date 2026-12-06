@@ -8,9 +8,11 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <commdlg.h>
 #include <iphlpapi.h>
 #include <powrprof.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 
 #include "common/win_utils.h"
@@ -87,10 +89,16 @@ std::string get_local_hostname() {
 }
 
 std::string get_exe_path() {
-    wchar_t buf[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (len == 0) return {};
-    return wide_to_utf8(std::wstring(buf, len));
+    std::wstring buf(MAX_PATH, L'\0');
+    while (buf.size() <= 32768) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) return {};
+        if (len < buf.size() - 1) {
+            return wide_to_utf8(std::wstring(buf.data(), len));
+        }
+        buf.resize(buf.size() * 2);
+    }
+    return {};
 }
 
 std::string get_exe_dir() {
@@ -156,7 +164,7 @@ std::vector<std::string> get_local_ipv4_addresses() {
     return result;
 }
 
-std::vector<std::string> get_local_ipv6_addresses() {
+std::vector<std::string> get_local_ipv6_addresses(bool include_link_local) {
     std::vector<std::string> result;
     ULONG buf_len = 32768;
     std::vector<uint8_t> buf(buf_len);
@@ -174,10 +182,15 @@ std::vector<std::string> get_local_ipv6_addresses() {
         for (auto* u = a->FirstUnicastAddress; u != nullptr; u = u->Next) {
             if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET6) {
                 auto* sin6 = reinterpret_cast<sockaddr_in6*>(u->Address.lpSockaddr);
-                if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) continue; // Prefer routable/ULA/Tailscale/global v6
+                const bool is_ll = (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) != 0);
+                if (is_ll && !include_link_local) continue;
                 char ip_buf[INET6_ADDRSTRLEN]{};
                 if (inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf))) {
-                    result.emplace_back(ip_buf);
+                    std::string s(ip_buf);
+                    if (is_ll && sin6->sin6_scope_id != 0) {
+                        s += "%" + std::to_string(sin6->sin6_scope_id);
+                    }
+                    result.emplace_back(std::move(s));
                 }
             }
         }
@@ -420,6 +433,53 @@ bool suspend_local_workstation() {
 bool shutdown_local_workstation() {
     enable_shutdown_privilege();
     return ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF, SHTDN_REASON_MAJOR_OTHER) != 0;
+}
+
+std::string open_file_dialog(void* owner_hwnd) {
+    wchar_t file_buf[4096]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = static_cast<HWND>(owner_hwnd);
+    ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn)) {
+        return wide_to_utf8(file_buf);
+    }
+    return {};
+}
+
+namespace {
+int CALLBACK browse_cb(HWND hwnd, UINT uMsg, LPARAM, LPARAM lpData) {
+    if (uMsg == BFFM_INITIALIZED && lpData) {
+        SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, lpData);
+    }
+    return 0;
+}
+} // namespace
+
+std::string browse_folder_dialog(void* owner_hwnd, const std::string& initial_dir) {
+    const std::wstring init_w = utf8_to_wide(initial_dir);
+    wchar_t display_name[MAX_PATH]{};
+    BROWSEINFOW bi{};
+    bi.hwndOwner = static_cast<HWND>(owner_hwnd);
+    bi.pszDisplayName = display_name;
+    bi.lpszTitle = L"Select Download Folder / Seleccionar Carpeta de Descargas";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+    if (!init_w.empty()) {
+        bi.lpfn = browse_cb;
+        bi.lParam = reinterpret_cast<LPARAM>(init_w.c_str());
+    }
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return {};
+    wchar_t path_buf[4096]{};
+    std::string out;
+    if (SHGetPathFromIDListW(pidl, path_buf)) {
+        out = wide_to_utf8(path_buf);
+    }
+    CoTaskMemFree(pidl);
+    return out;
 }
 
 } // namespace desklink

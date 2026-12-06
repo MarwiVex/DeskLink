@@ -88,13 +88,17 @@ void ByteWriter::write_bytes(const void* data, size_t len) {
 }
 
 void ByteWriter::write_string(const std::string& s) {
-    const uint32_t len = static_cast<uint32_t>(s.size());
+    constexpr size_t kMaxStr = 0xFFFFFFFFULL;
+    const size_t clamped = s.size() > kMaxStr ? kMaxStr : s.size();
+    const uint32_t len = static_cast<uint32_t>(clamped);
     write_u32(len);
     write_bytes(s.data(), len);
 }
 
 void ByteWriter::write_blob(const std::vector<uint8_t>& b) {
-    const uint32_t len = static_cast<uint32_t>(b.size());
+    constexpr size_t kMaxBlob = 0xFFFFFFFFULL;
+    const size_t clamped = b.size() > kMaxBlob ? kMaxBlob : b.size();
+    const uint32_t len = static_cast<uint32_t>(clamped);
     write_u32(len);
     write_bytes(b.data(), len);
 }
@@ -212,7 +216,8 @@ bool deserialize(const uint8_t* data, size_t len, DiscoveryBeaconMsg& out) {
            r.read_u16(out.bulk_port) &&
            r.read_bool(out.has_mac) &&
            r.read_bytes(out.mac.data(), 6) &&
-           read_monitors(r, out.monitors);
+           read_monitors(r, out.monitors) &&
+           r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const HandshakeHelloMsg& m) {
@@ -248,7 +253,8 @@ bool deserialize(const uint8_t* data, size_t len, HandshakeHelloMsg& out) {
            r.read_bytes(out.mac.data(), 6) &&
            r.read_blob(out.ecdh_public_blob, 4096) &&
            r.read_blob(out.identity_public_blob, 4096) &&
-           read_monitors(r, out.monitors);
+           read_monitors(r, out.monitors) &&
+           r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const HandshakeVerifyMsg& m) {
@@ -268,7 +274,8 @@ bool deserialize(const uint8_t* data, size_t len, HandshakeVerifyMsg& out) {
     return r.read_string(out.peer_id, 64) &&
            r.read_bool(out.has_pin_proof) &&
            r.read_bytes(out.pin_proof.data(), 32) &&
-           r.read_blob(out.ecdsa_signature, 2048);
+           r.read_blob(out.ecdsa_signature, 2048) &&
+           r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const HandshakeResultMsg& m) {
@@ -284,7 +291,8 @@ bool deserialize(const uint8_t* data, size_t len, HandshakeResultMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::HandshakeResult, ok);
     if (!ok) return false;
-    return r.read_bool(out.accepted) && r.read_bool(out.key_mismatch) && r.read_string(out.reason, 512);
+    return r.read_bool(out.accepted) && r.read_bool(out.key_mismatch) &&
+           r.read_string(out.reason, 512) && r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const MouseMoveAbsMsg& m) {
@@ -305,7 +313,8 @@ bool deserialize(const uint8_t* data, size_t len, MouseMoveAbsMsg& out) {
     auto r = start_read(data, len, MsgType::MouseMoveAbs, ok);
     return ok && r.read_u32(out.seq) && r.read_f32(out.norm_x) && r.read_f32(out.norm_y) &&
            r.read_i32(out.target_x) && r.read_i32(out.target_y) &&
-           r.read_bool(out.has_pixel_coords) && r.read_u64(out.timestamp_us);
+           r.read_bool(out.has_pixel_coords) && r.read_u64(out.timestamp_us) &&
+           r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const MouseMoveRelMsg& m) {
@@ -321,7 +330,8 @@ std::vector<uint8_t> serialize(const MouseMoveRelMsg& m) {
 bool deserialize(const uint8_t* data, size_t len, MouseMoveRelMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::MouseMoveRel, ok);
-    return ok && r.read_u32(out.seq) && r.read_i32(out.dx) && r.read_i32(out.dy) && r.read_u64(out.timestamp_us);
+    return ok && r.read_u32(out.seq) && r.read_i32(out.dx) && r.read_i32(out.dy) &&
+           r.read_u64(out.timestamp_us) && r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const MouseButtonMsg& m) {
@@ -337,7 +347,9 @@ std::vector<uint8_t> serialize(const MouseButtonMsg& m) {
 bool deserialize(const uint8_t* data, size_t len, MouseButtonMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::MouseButton, ok);
-    return ok && r.read_u8(out.button) && r.read_bool(out.down) && r.read_i32(out.x) && r.read_i32(out.y);
+    return ok && r.read_u8(out.button) && out.button >= 1 && out.button <= 5 &&
+           r.read_bool(out.down) && r.read_i32(out.x) && r.read_i32(out.y) &&
+           r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const MouseWheelMsg& m) {
@@ -351,24 +363,32 @@ std::vector<uint8_t> serialize(const MouseWheelMsg& m) {
 bool deserialize(const uint8_t* data, size_t len, MouseWheelMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::MouseWheel, ok);
-    return ok && r.read_bool(out.horizontal) && r.read_i32(out.delta);
+    return ok && r.read_bool(out.horizontal) && r.read_i32(out.delta) && r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const KeyEventMsg& m) {
-    ByteWriter w(12);
+    ByteWriter w(16);
     w.write_u16(static_cast<uint16_t>(MsgType::KeyEvent));
     w.write_u16(m.vk_code);
     w.write_u16(m.scan_code);
     w.write_bool(m.down);
     w.write_bool(m.extended);
+    w.write_u32(m.unicode_char);
     return w.take();
 }
 
 bool deserialize(const uint8_t* data, size_t len, KeyEventMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::KeyEvent, ok);
-    return ok && r.read_u16(out.vk_code) && r.read_u16(out.scan_code) &&
-           r.read_bool(out.down) && r.read_bool(out.extended);
+    if (!ok || !r.read_u16(out.vk_code) || !r.read_u16(out.scan_code) ||
+        !r.read_bool(out.down) || !r.read_bool(out.extended)) {
+        return false;
+    }
+    out.unicode_char = 0;
+    if (r.remaining() == 4) {
+        return r.read_u32(out.unicode_char);
+    }
+    return r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const LockKeysStateMsg& m) {
@@ -383,7 +403,8 @@ std::vector<uint8_t> serialize(const LockKeysStateMsg& m) {
 bool deserialize(const uint8_t* data, size_t len, LockKeysStateMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::LockKeysState, ok);
-    return ok && r.read_bool(out.caps_lock) && r.read_bool(out.num_lock) && r.read_bool(out.scroll_lock);
+    return ok && r.read_bool(out.caps_lock) && r.read_bool(out.num_lock) &&
+           r.read_bool(out.scroll_lock) && r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const TouchpadGestureMsg& m) {
@@ -397,7 +418,11 @@ bool deserialize(const uint8_t* data, size_t len, TouchpadGestureMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::TouchpadGesture, ok);
     uint8_t g = 0;
-    if (!ok || !r.read_u8(g)) return false;
+    if (!ok || !r.read_u8(g) || r.remaining() != 0) return false;
+    if (g < static_cast<uint8_t>(TouchpadGestureType::ThreeFingerUp) ||
+        g > static_cast<uint8_t>(TouchpadGestureType::FourFingerSwitch)) {
+        return false;
+    }
     out.gesture = static_cast<TouchpadGestureType>(g);
     return true;
 }
@@ -419,7 +444,8 @@ bool deserialize(const uint8_t* data, size_t len, FocusEnterMsg& out) {
     auto r = start_read(data, len, MsgType::FocusEnter, ok);
     return ok && r.read_i32(out.entry_x) && r.read_i32(out.entry_y) &&
            r.read_bool(out.relative_mode) &&
-           r.read_bool(out.locks.caps_lock) && r.read_bool(out.locks.num_lock) && r.read_bool(out.locks.scroll_lock);
+           r.read_bool(out.locks.caps_lock) && r.read_bool(out.locks.num_lock) &&
+           r.read_bool(out.locks.scroll_lock) && r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const FocusLeaveMsg& m) {
@@ -432,7 +458,7 @@ std::vector<uint8_t> serialize(const FocusLeaveMsg& m) {
 bool deserialize(const uint8_t* data, size_t len, FocusLeaveMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::FocusLeave, ok);
-    return ok && r.read_bool(out.hide_cursor);
+    return ok && r.read_bool(out.hide_cursor) && r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const AudioFrameMsg& m) {
@@ -461,9 +487,14 @@ bool deserialize(const uint8_t* data, size_t len, AudioFrameMsg& out) {
         !r.read_u8(out.channels) ||
         !r.read_u16(out.frame_samples) ||
         !r.read_u64(out.timestamp_us) ||
-        !r.read_blob(out.payload, 65536)) {
+        !r.read_blob(out.payload, 65536) ||
+        r.remaining() != 0) {
         return false;
     }
+    if (codec_u8 > static_cast<uint8_t>(AudioCodecType::PCM24)) return false;
+    if (out.channels < 1 || out.channels > 2) return false;
+    if (out.sample_rate < 8000 || out.sample_rate > 192000) return false;
+    if (out.frame_samples < 1 || out.frame_samples > 4096) return false;
     out.codec = static_cast<AudioCodecType>(codec_u8);
     return true;
 }
@@ -484,7 +515,8 @@ bool deserialize(const uint8_t* data, size_t len, PingPongMsg& out) {
     const auto t = static_cast<MsgType>(raw);
     if (t != MsgType::Ping && t != MsgType::Pong) return false;
     ByteReader r(data + 2, len - 2);
-    return r.read_u32(out.ping_id) && r.read_u64(out.t_origin_us) && r.read_u64(out.t_remote_rx_us);
+    return r.read_u32(out.ping_id) && r.read_u64(out.t_origin_us) &&
+           r.read_u64(out.t_remote_rx_us) && r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const SystemActionMsg& m) {
@@ -498,7 +530,11 @@ bool deserialize(const uint8_t* data, size_t len, SystemActionMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::SystemAction, ok);
     uint8_t raw = 0;
-    if (!ok || !r.read_u8(raw)) return false;
+    if (!ok || !r.read_u8(raw) || r.remaining() != 0) return false;
+    if (raw < static_cast<uint8_t>(SystemActionType::LockWorkstation) ||
+        raw > static_cast<uint8_t>(SystemActionType::SendSAS)) {
+        return false;
+    }
     out.action = static_cast<SystemActionType>(raw);
     return true;
 }
@@ -526,7 +562,7 @@ bool deserialize(const uint8_t* data, size_t len, TopologyUpdateMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::TopologyUpdate, ok);
     if (!ok || !r.read_string(out.peer_id, 64) || !read_monitors(r, out.monitors)) return false;
-    if (r.remaining() >= 2) {
+    if (r.remaining() != 0) {
         uint16_t lcnt = 0;
         if (!r.read_u16(lcnt) || lcnt > 64) return false;
         out.layouts.resize(lcnt);
@@ -542,16 +578,16 @@ bool deserialize(const uint8_t* data, size_t len, TopologyUpdateMsg& out) {
             }
         }
     }
-    return true;
+    return r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const DragDropNotifyMsg& m) {
     ByteWriter w(128);
     w.write_u16(static_cast<uint16_t>(MsgType::DragDropNotify));
     w.write_bool(m.active);
-    const uint32_t cnt = static_cast<uint32_t>(m.file_names.size());
-    w.write_u32(cnt);
-    for (const auto& f : m.file_names) w.write_string(f);
+    const size_t safe_cnt = m.file_names.size() > 4096 ? 4096 : m.file_names.size();
+    w.write_u32(static_cast<uint32_t>(safe_cnt));
+    for (size_t i = 0; i < safe_cnt; ++i) w.write_string(m.file_names[i]);
     return w.take();
 }
 
@@ -565,7 +601,7 @@ bool deserialize(const uint8_t* data, size_t len, DragDropNotifyMsg& out) {
     for (uint32_t i = 0; i < cnt; ++i) {
         if (!r.read_string(out.file_names[i], 4096)) return false;
     }
-    return true;
+    return r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const ClipboardPayloadMsg& m) {
@@ -574,9 +610,9 @@ std::vector<uint8_t> serialize(const ClipboardPayloadMsg& m) {
     w.write_u64(m.hash_prefix);
     w.write_u8(static_cast<uint8_t>(m.format));
     w.write_blob(m.data);
-    const uint32_t cnt = static_cast<uint32_t>(m.file_names.size());
-    w.write_u32(cnt);
-    for (const auto& f : m.file_names) w.write_string(f);
+    const size_t safe_cnt = m.file_names.size() > 4096 ? 4096 : m.file_names.size();
+    w.write_u32(static_cast<uint32_t>(safe_cnt));
+    for (size_t i = 0; i < safe_cnt; ++i) w.write_string(m.file_names[i]);
     return w.take();
 }
 
@@ -589,6 +625,10 @@ bool deserialize(const uint8_t* data, size_t len, ClipboardPayloadMsg& out) {
         !r.read_blob(out.data, 64 * 1024 * 1024)) {
         return false;
     }
+    if (fmt < static_cast<uint8_t>(ClipboardFormatType::TextUtf8) ||
+        fmt > static_cast<uint8_t>(ClipboardFormatType::PngImage)) {
+        return false;
+    }
     out.format = static_cast<ClipboardFormatType>(fmt);
     uint32_t cnt = 0;
     if (!r.read_u32(cnt) || cnt > 4096) return false;
@@ -596,7 +636,7 @@ bool deserialize(const uint8_t* data, size_t len, ClipboardPayloadMsg& out) {
     for (uint32_t i = 0; i < cnt; ++i) {
         if (!r.read_string(out.file_names[i], 4096)) return false;
     }
-    return true;
+    return r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const FileOfferMsg& m) {
@@ -614,7 +654,8 @@ bool deserialize(const uint8_t* data, size_t len, FileOfferMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::FileOffer, ok);
     return ok && r.read_u64(out.transfer_id) && r.read_string(out.filename, 1024) &&
-           r.read_u64(out.total_bytes) && r.read_bool(out.is_drag_drop) && r.read_bytes(out.sha256.data(), 32);
+           r.read_u64(out.total_bytes) && r.read_bool(out.is_drag_drop) &&
+           r.read_bytes(out.sha256.data(), 32) && r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const FileDecisionMsg& m) {
@@ -628,7 +669,7 @@ std::vector<uint8_t> serialize(const FileDecisionMsg& m) {
 bool deserialize(const uint8_t* data, size_t len, FileDecisionMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::FileDecision, ok);
-    return ok && r.read_u64(out.transfer_id) && r.read_bool(out.accepted);
+    return ok && r.read_u64(out.transfer_id) && r.read_bool(out.accepted) && r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const FileChunkMsg& m) {
@@ -644,7 +685,7 @@ bool deserialize(const uint8_t* data, size_t len, FileChunkMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::FileChunk, ok);
     return ok && r.read_u64(out.transfer_id) && r.read_u64(out.offset) &&
-           r.read_blob(out.data, 16 * 1024 * 1024);
+           r.read_blob(out.data, 16 * 1024 * 1024) && r.remaining() == 0;
 }
 
 std::vector<uint8_t> serialize(const FileCompleteMsg& m) {
@@ -658,7 +699,7 @@ std::vector<uint8_t> serialize(const FileCompleteMsg& m) {
 bool deserialize(const uint8_t* data, size_t len, FileCompleteMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::FileComplete, ok);
-    return ok && r.read_u64(out.transfer_id) && r.read_bool(out.ok);
+    return ok && r.read_u64(out.transfer_id) && r.read_bool(out.ok) && r.remaining() == 0;
 }
 
 } // namespace desklink

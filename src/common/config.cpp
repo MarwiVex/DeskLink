@@ -4,8 +4,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <windows.h>
+
 #include <array>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <random>
 
@@ -94,13 +97,17 @@ std::string AppConfig::default_config_path() {
 }
 
 bool AppConfig::load(const std::string& path) {
-    std::ifstream ifs(path);
+    std::ifstream ifs(std::filesystem::path(utf8_to_wide(path)));
     if (!ifs) return false;
     try {
         json j;
         ifs >> j;
 
         if (j.contains("start_minimized")) start_minimized = j["start_minimized"].get<bool>();
+        if (j.contains("language")) {
+            const std::string lang = j["language"].get<std::string>();
+            if (lang == "es" || lang == "en") language = lang;
+        }
 
         if (j.contains("network")) {
             const auto& n = j["network"];
@@ -158,6 +165,8 @@ bool AppConfig::load(const std::string& path) {
             audio.enabled = a.value("enabled", audio.enabled);
             audio.hub_mode = a.value("hub_mode", audio.hub_mode);
             audio.capture_source = static_cast<AudioCaptureSource>(a.value("capture_source", static_cast<int>(audio.capture_source)));
+            audio.target_process_pid = a.value("target_process_pid", audio.target_process_pid);
+            audio.process_loopback_exclude = a.value("process_loopback_exclude", audio.process_loopback_exclude);
             audio.default_codec = static_cast<AudioCodecType>(a.value("default_codec", static_cast<int>(audio.default_codec)));
             audio.sample_rate = a.value("sample_rate", audio.sample_rate);
             audio.bit_depth = static_cast<uint8_t>(a.value("bit_depth", static_cast<int>(audio.bit_depth)));
@@ -243,6 +252,7 @@ bool AppConfig::save(const std::string& path) const {
     try {
         json j;
         j["start_minimized"] = start_minimized;
+        j["language"] = language;
 
         json mp_arr = json::array();
         for (const auto& mp : network.manual_peers) {
@@ -303,6 +313,8 @@ bool AppConfig::save(const std::string& path) const {
             {"enabled", audio.enabled},
             {"hub_mode", audio.hub_mode},
             {"capture_source", static_cast<int>(audio.capture_source)},
+            {"target_process_pid", audio.target_process_pid},
+            {"process_loopback_exclude", audio.process_loopback_exclude},
             {"default_codec", static_cast<int>(audio.default_codec)},
             {"sample_rate", audio.sample_rate},
             {"bit_depth", static_cast<int>(audio.bit_depth)},
@@ -363,9 +375,23 @@ bool AppConfig::save(const std::string& path) const {
         }
         j["topology"] = topo_arr;
 
-        std::ofstream ofs(path, std::ios::trunc);
-        if (!ofs) return false;
-        ofs << j.dump(2);
+        const std::wstring wpath = utf8_to_wide(path);
+        const std::wstring wtmp = wpath + L".tmp";
+        {
+            std::ofstream ofs(std::filesystem::path(wtmp), std::ios::trunc | std::ios::binary);
+            if (!ofs) return false;
+            ofs << j.dump(2);
+            ofs.flush();
+            if (!ofs.good()) return false;
+        }
+        if (!MoveFileExW(wtmp.c_str(), wpath.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(wtmp.c_str());
+            std::ofstream ofs(std::filesystem::path(wpath), std::ios::trunc | std::ios::binary);
+            if (!ofs) return false;
+            ofs << j.dump(2);
+            return ofs.good();
+        }
         return true;
     } catch (const std::exception& e) {
         log_error(std::string("Failed to save config: ") + e.what());

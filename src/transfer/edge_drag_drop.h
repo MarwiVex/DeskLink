@@ -37,6 +37,8 @@ public:
 private:
     void thread_proc();
     void rebuild_windows_on_thread();
+    void update_strip_hit_test(bool allow_drop_hit);
+    static intptr_t __stdcall strip_wnd_proc(void* hwnd, unsigned int msg, uintptr_t wparam, intptr_t lparam);
 
     EdgeDropTriggeredCallback on_edge_drop_;
     std::mutex mutex_;
@@ -44,7 +46,12 @@ private:
     std::vector<std::string> pending_drop_paths_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> ole_drag_active_{false};
+    std::atomic<bool> drag_from_outside_{false};
+    bool strips_clickable_ = false;
+    bool prev_lbutton_down_ = false;
     unsigned long thread_id_ = 0;
+    void* ready_event_ = nullptr;
     std::thread worker_;
     std::vector<void*> strip_hwnds_;
 };

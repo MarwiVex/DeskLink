@@ -1,4 +1,5 @@
 #include "ui/ui_window.h"
+#include "ui/i18n.h"
 #include "common/win_utils.h"
 
 #include <imgui.h>
@@ -16,17 +17,19 @@ void UiWindow::render_tab_topology() {
     const auto shared_edges = app_.topology().active_shared_edges();
     const PeerId focus = app_.active_focus_peer();
 
-    ImGui::TextWrapped("Drag each PC's monitor group freely to match your physical desk layout (left/right/above/below/staggered). Multi-monitor & DPI differences are compensated automatically.");
+    ImGui::TextWrapped("%s", tr("topo.help"));
     ImGui::SetNextItemWidth(220.0f);
-    ImGui::SliderFloat("Canvas Zoom", &state_.canvas_zoom, 0.06f, 0.35f, "%.2fx");
+    ImGui::SliderFloat(tr_id("topo.canvas_zoom", "topo_canvas_zoom").c_str(),
+                       &state_.canvas_zoom, 0.06f, 0.35f, "%.2fx");
     ImGui::SameLine();
-    if (ImGui::Button("Reset View")) {
+    if (ImGui::Button(tr_id("topo.reset_view", "topo_reset_view").c_str())) {
         state_.canvas_zoom = 0.14f;
         state_.canvas_pan_x = 120.0f;
         state_.canvas_pan_y = 90.0f;
     }
     ImGui::SameLine();
-    if (ImGui::Checkbox("Magnetic Snap (Hold Alt to bypass)", &cfg.input.magnetic_snap_enabled)) {
+    if (ImGui::Checkbox(tr_id("topo.magnetic_snap", "topo_magnetic_snap").c_str(),
+                        &cfg.input.magnetic_snap_enabled)) {
         app_.update_config(cfg);
     }
 
@@ -154,34 +157,35 @@ void UiWindow::render_tab_topology() {
     if (!state_.selected_peer.empty()) {
         float sens = app_.topology().peer_sensitivity(state_.selected_peer);
         ImGui::SetNextItemWidth(180.0f);
-        if (ImGui::SliderFloat("Peer Sensitivity", &sens, 0.25f, 3.0f, "%.2fx")) {
+        if (slider_float_debounced(tr_id("topo.peer_sensitivity", "topo_peer_sens").c_str(),
+                                   &sens, 0.25f, 3.0f, "%.2fx", state_.slider_draft)) {
             app_.topology().set_peer_sensitivity(state_.selected_peer, sens);
             app_.save_config();
         }
         if (state_.selected_peer != cfg.network.local_peer_id) {
             ImGui::SameLine();
-            if (ImGui::Button("Switch Focus")) {
+            if (ImGui::Button(tr_id("topo.switch_focus", "topo_switch_focus").c_str())) {
                 app_.switch_focus_to_peer(state_.selected_peer);
             }
             ImGui::SameLine();
-            if (ImGui::Button("Lock")) {
+            if (ImGui::Button(tr_id("topo.lock", "topo_lock").c_str())) {
                 app_.trigger_remote_action(state_.selected_peer, SystemActionType::LockWorkstation);
             }
             ImGui::SameLine();
-            if (ImGui::Button("Sleep")) {
+            if (ImGui::Button(tr_id("topo.sleep", "topo_sleep").c_str())) {
                 app_.trigger_remote_action(state_.selected_peer, SystemActionType::Sleep);
             }
             ImGui::SameLine();
-            if (ImGui::Button("Wake-on-LAN")) {
+            if (ImGui::Button(tr_id("topo.wol", "topo_wol").c_str())) {
                 app_.trigger_wake_on_lan(state_.selected_peer);
             }
             ImGui::SameLine();
-            if (ImGui::Button("Ctrl+Alt+Del")) {
+            if (ImGui::Button(tr_id("topo.sas", "topo_sas").c_str())) {
                 app_.trigger_remote_action(state_.selected_peer, SystemActionType::SendSAS);
             }
         }
     } else {
-        ImGui::TextDisabled("Click any monitor above to adjust sensitivity or send remote actions. Cyan glow = active crossing edges.");
+        ImGui::TextDisabled("%s", tr("topo.footer_hint"));
     }
 }
 

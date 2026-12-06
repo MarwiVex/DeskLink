@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio/audio_capture.h"
 #include "audio/audio_codec.h"
 #include "audio/jitter_buffer.h"
 #include "common/types.h"
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace desklink {
@@ -25,7 +27,8 @@ struct PeerAudioPlaybackStats {
 /**
  * Event-driven WASAPI multi-peer audio mixer & renderer:
  * - Supports Shared and Exclusive mode (with Shared fallback)
- * - Supports 48 / 96 kHz and 16 / 24-bit output
+ * - Supports 48 / 96 kHz and 16 / 24-bit (in-32 or packed) output
+ * - Distinct per-peer, per-stream jitter buffers and continuous cubic resampling
  * - Per-peer gain, mute, VU meters, Auto-Ducking, and VB-Cable detection
  */
 class AudioPlayback {
@@ -48,14 +51,19 @@ public:
     void set_peer_mix(const PeerId& peer_id, float gain, bool muted);
     void push_peer_pcm(const PeerId& peer_id, const float* interleaved_stereo,
                        size_t frames_per_ch, uint32_t stream_sample_rate = 48000);
+    void push_peer_pcm(const PeerId& peer_id, uint8_t stream_id, const float* interleaved_stereo,
+                       size_t frames_per_ch, uint32_t stream_sample_rate = 48000);
     void remove_peer(const PeerId& peer_id);
 
     PeerAudioPlaybackStats get_peer_stats(const PeerId& peer_id) const;
     double wasapi_period_ms() const { return wasapi_period_ms_.load(std::memory_order_relaxed); }
 
 private:
+    using ChannelKey = std::pair<PeerId, uint8_t>;
+
     struct PeerChannel {
         AudioJitterBuffer jitter;
+        StereoResampler resampler;
         uint32_t rate = 48000;
         float gain = 1.0f;
         bool muted = false;
@@ -65,7 +73,7 @@ private:
     };
 
     void playback_thread_proc();
-    std::shared_ptr<PeerChannel> get_or_create_channel(const PeerId& peer_id, uint32_t stream_rate);
+    std::shared_ptr<PeerChannel> get_or_create_channel(const PeerId& peer_id, uint8_t stream_id, uint32_t stream_rate);
 
     std::string device_id_;
     uint32_t target_sample_rate_ = 48000;
@@ -80,7 +88,7 @@ private:
     PeerId focused_peer_;
 
     mutable std::mutex channels_mutex_;
-    std::map<PeerId, std::shared_ptr<PeerChannel>> channels_;
+    std::map<ChannelKey, std::shared_ptr<PeerChannel>> channels_;
 
     std::atomic<bool> running_{false};
     void* stop_event_ = nullptr;

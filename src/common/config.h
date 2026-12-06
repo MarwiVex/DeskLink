@@ -96,6 +96,7 @@ struct AppConfig {
     TransferSettings transfer;
     std::vector<PeerLayout> topology;
     bool start_minimized = false;
+    std::string language = "es";
 
     void apply_preset(NetworkPreset preset);
     static AppConfig create_default();

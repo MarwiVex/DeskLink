@@ -4,6 +4,7 @@
 #include "protocol/messages.h"
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -20,7 +21,7 @@ struct ClipboardCallbacks {
 /**
  * Windows clipboard listener & synchronizer:
  * - UTF-8 text, HTML, RTF, PNG / CF_DIBV5 (alpha-preserving via WIC), and CF_HDROP files
- * - SHA-256 loop guard & 5-attempt OpenClipboard retry
+ * - SHA-256 + timestamp loop guard & 5-attempt OpenClipboard retry on HWND owner thread
  */
 class ClipboardSync {
 public:
@@ -37,6 +38,10 @@ public:
 private:
     void thread_proc();
     void handle_clipboard_update();
+    void apply_remote_clipboard_on_thread(const ClipboardPayloadMsg& msg);
+    void set_local_file_drop_on_thread(const std::vector<std::string>& file_paths);
+    void drain_pending_remote();
+    void drain_pending_file_drops();
     static intptr_t __stdcall wnd_proc(void* hwnd, unsigned int msg, uintptr_t wparam, intptr_t lparam);
 
     TransferSettings settings_;
@@ -44,10 +49,17 @@ private:
     ClipboardCallbacks callbacks_;
 
     uint64_t last_hash_ = 0;
-    std::atomic<bool> suppress_next_{false};
+    uint64_t last_applied_hash_ = 0;
+    uint64_t suppress_until_us_ = 0;
+
+    std::mutex queue_mutex_;
+    std::deque<ClipboardPayloadMsg> pending_remote_;
+    std::deque<std::vector<std::string>> pending_file_drops_;
+
     std::atomic<bool> running_{false};
     unsigned long thread_id_ = 0;
     void* hwnd_ = nullptr;
+    void* ready_event_ = nullptr;
     std::thread worker_;
 
     uint32_t cf_html_ = 0;

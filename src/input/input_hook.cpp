@@ -6,21 +6,74 @@
 #endif
 
 #include <windows.h>
+#include <mmsystem.h>
+#include <hidsdi.h>
 
 #include "input/input_hook.h"
 #include "common/logger.h"
 #include "common/win_utils.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 
 namespace desklink {
+
+namespace {
+struct TimePeriodGuard {
+    bool active = false;
+    explicit TimePeriodGuard(UINT period_ms) {
+        active = (timeBeginPeriod(period_ms) == TIMERR_NOERROR);
+        period_ = period_ms;
+    }
+    ~TimePeriodGuard() {
+        if (active) {
+            timeEndPeriod(period_);
+        }
+    }
+private:
+    UINT period_ = 1;
+};
+} // namespace
 
 InputHook* InputHook::instance_ = nullptr;
 
 InputHook::~InputHook() {
     stop();
+}
+
+void InputHook::reset_modifier_and_local_state() {
+    l_ctrl_.store(false, std::memory_order_relaxed);
+    r_ctrl_.store(false, std::memory_order_relaxed);
+    l_alt_.store(false, std::memory_order_relaxed);
+    r_alt_.store(false, std::memory_order_relaxed);
+    l_shift_.store(false, std::memory_order_relaxed);
+    r_shift_.store(false, std::memory_order_relaxed);
+    l_win_.store(false, std::memory_order_relaxed);
+    r_win_.store(false, std::memory_order_relaxed);
+    ptt_active_.store(false, std::memory_order_relaxed);
+
+    for (auto& k : local_keys_down_) {
+        k.store(false, std::memory_order_relaxed);
+    }
+    for (auto& b : local_buttons_down_) {
+        b.store(false, std::memory_order_relaxed);
+    }
+
+    hid_last_gesture_us_ = 0;
+    hid_dx_ = 0.0f;
+    hid_dy_ = 0.0f;
+    hid_fingers_ = 0;
+    hid_has_prev_xy_ = false;
+    hid_prev_x_ = 0;
+    hid_prev_y_ = 0;
+    hid_last_dev_ = nullptr;
+    hid_preparsed_.clear();
+    raw_abs_valid_ = false;
+    raw_abs_last_x_ = 0;
+    raw_abs_last_y_ = 0;
 }
 
 bool InputHook::start(const InputSettings& settings, InputHookCallbacks callbacks) {
@@ -29,12 +82,30 @@ bool InputHook::start(const InputSettings& settings, InputHookCallbacks callback
     callbacks_ = std::move(callbacks);
     instance_ = this;
     queue_.clear();
+    reset_modifier_and_local_state();
 
     wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    ready_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!wake_event_ || !ready_event_) {
+        stop();
+        return false;
+    }
+
+    hooks_ready_ok_.store(false, std::memory_order_release);
     running_ = true;
 
     dispatch_thread_ = std::thread(&InputHook::dispatch_thread_proc, this);
     hook_thread_ = std::thread(&InputHook::hook_thread_proc, this);
+
+    const DWORD wait_res = WaitForSingleObject(static_cast<HANDLE>(ready_event_), 5000);
+    const bool ready_ok = (wait_res == WAIT_OBJECT_0) && hooks_ready_ok_.load(std::memory_order_acquire);
+    if (!ready_ok) {
+        stop();
+        return false;
+    }
+
+    CloseHandle(static_cast<HANDLE>(ready_event_));
+    ready_event_ = nullptr;
     return true;
 }
 
@@ -49,11 +120,16 @@ void InputHook::stop() {
     }
     if (hook_thread_.joinable()) hook_thread_.join();
     if (dispatch_thread_.joinable()) dispatch_thread_.join();
+    if (ready_event_) {
+        CloseHandle(static_cast<HANDLE>(ready_event_));
+        ready_event_ = nullptr;
+    }
     if (wake_event_) {
         CloseHandle(static_cast<HANDLE>(wake_event_));
         wake_event_ = nullptr;
     }
     hook_thread_id_ = 0;
+    reset_modifier_and_local_state();
     if (instance_ == this) instance_ = nullptr;
 }
 
@@ -62,10 +138,9 @@ void InputHook::update_settings(const InputSettings& settings) {
     settings_ = settings;
 }
 
-void InputHook::set_remote_capture(bool active, int32_t anchor_x, int32_t anchor_y) {
-    anchor_x_.store(anchor_x, std::memory_order_relaxed);
-    anchor_y_.store(anchor_y, std::memory_order_relaxed);
+void InputHook::set_remote_capture(bool active, int32_t /*anchor_x*/, int32_t /*anchor_y*/) {
     reset_ll_tracking_.store(true, std::memory_order_release);
+    reset_raw_tracking_.store(true, std::memory_order_release);
     remote_capture_.store(active, std::memory_order_release);
 }
 
@@ -103,17 +178,53 @@ bool InputHook::classify_touchpad_swipe(int finger_count, float dx, float dy, To
     return true;
 }
 
+bool InputHook::is_altgr_active(bool l_ctrl, bool r_ctrl, bool l_alt, bool r_alt) {
+    return l_ctrl && r_alt && !r_ctrl && !l_alt;
+}
+
 uint32_t InputHook::current_modifiers() const {
+    const bool lc = l_ctrl_.load(std::memory_order_relaxed);
+    const bool rc = r_ctrl_.load(std::memory_order_relaxed);
+    const bool la = l_alt_.load(std::memory_order_relaxed);
+    const bool ra = r_alt_.load(std::memory_order_relaxed);
+
     uint32_t mods = 0;
-    if (mod_alt_.load(std::memory_order_relaxed)) mods |= MOD_ALT;
-    if (mod_ctrl_.load(std::memory_order_relaxed)) mods |= MOD_CONTROL;
-    if (mod_shift_.load(std::memory_order_relaxed)) mods |= MOD_SHIFT;
-    if (mod_win_.load(std::memory_order_relaxed)) mods |= MOD_WIN;
+    if (!is_altgr_active(lc, rc, la, ra)) {
+        if (la || ra) mods |= MOD_ALT;
+        if (lc || rc) mods |= MOD_CONTROL;
+    }
+    if (l_shift_.load(std::memory_order_relaxed) || r_shift_.load(std::memory_order_relaxed)) mods |= MOD_SHIFT;
+    if (l_win_.load(std::memory_order_relaxed) || r_win_.load(std::memory_order_relaxed)) mods |= MOD_WIN;
     return mods;
+}
+
+bool InputHook::push_event(const CapturedEvent& ev, bool critical) {
+    if (queue_.push(ev)) {
+        if (wake_event_) SetEvent(static_cast<HANDLE>(wake_event_));
+        return true;
+    }
+    if (!critical) {
+        return false;
+    }
+    if (wake_event_) SetEvent(static_cast<HANDLE>(wake_event_));
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        SwitchToThread();
+        if (queue_.push(ev)) {
+            if (wake_event_) SetEvent(static_cast<HANDLE>(wake_event_));
+            return true;
+        }
+    }
+    log_warn("InputHook: RingBuffer full, critical input/hotkey event dropped");
+    return false;
 }
 
 bool InputHook::check_hotkey_match(uint16_t vk, bool down, bool& out_consume) {
     out_consume = false;
+    const bool altgr = is_altgr_active(
+        l_ctrl_.load(std::memory_order_relaxed),
+        r_ctrl_.load(std::memory_order_relaxed),
+        l_alt_.load(std::memory_order_relaxed),
+        r_alt_.load(std::memory_order_relaxed));
     const uint32_t mods = current_modifiers();
 
     InputSettings s;
@@ -123,45 +234,64 @@ bool InputHook::check_hotkey_match(uint16_t vk, bool down, bool& out_consume) {
     }
 
     auto match = [&](const HotkeyBinding& hb) -> bool {
-        return hb.vk_code != 0 && hb.vk_code == vk && hb.modifiers == mods;
+        if (hb.vk_code == 0 || hb.vk_code != vk || hb.modifiers != mods) {
+            return false;
+        }
+        if (altgr && (hb.modifiers & (MOD_CONTROL | MOD_ALT)) == (MOD_CONTROL | MOD_ALT)) {
+            return false;
+        }
+        return true;
     };
 
     if (match(s.hotkey_mic_ptt)) {
         if (down && !ptt_active_.exchange(true)) {
-            if (callbacks_.on_mic_ptt) callbacks_.on_mic_ptt(true);
+            CapturedEvent ev{};
+            ev.kind = CapturedEventKind::MicPtt;
+            ev.timestamp_us = qpc_now_us();
+            ev.down = true;
+            push_event(ev, true);
         } else if (!down && ptt_active_.exchange(false)) {
-            if (callbacks_.on_mic_ptt) callbacks_.on_mic_ptt(false);
+            CapturedEvent ev{};
+            ev.kind = CapturedEventKind::MicPtt;
+            ev.timestamp_us = qpc_now_us();
+            ev.down = false;
+            push_event(ev, true);
         }
         return true;
     }
     if (!down) return false;
 
-    if (match(s.hotkey_cursor_lock)) {
+    auto emit_hotkey = [&](HotkeyActionKind action, int32_t peer_idx = 0) {
         out_consume = true;
-        if (callbacks_.on_toggle_cursor_lock) callbacks_.on_toggle_cursor_lock();
+        CapturedEvent ev{};
+        ev.kind = CapturedEventKind::HotkeyTrigger;
+        ev.timestamp_us = qpc_now_us();
+        ev.hotkey_action = action;
+        ev.peer_index = peer_idx;
+        push_event(ev, true);
+    };
+
+    if (match(s.hotkey_cursor_lock)) {
+        emit_hotkey(HotkeyActionKind::CursorLock);
         return true;
     }
     if (match(s.hotkey_gaming_mode)) {
-        out_consume = true;
-        if (callbacks_.on_toggle_gaming_mode) callbacks_.on_toggle_gaming_mode();
+        emit_hotkey(HotkeyActionKind::GamingMode);
         return true;
     }
     if (match(s.hotkey_lock_all)) {
-        out_consume = true;
-        if (callbacks_.on_lock_all_hotkey) callbacks_.on_lock_all_hotkey();
+        emit_hotkey(HotkeyActionKind::LockAll);
         return true;
     }
     for (size_t i = 0; i < s.peer_hotkeys.size(); ++i) {
         if (match(s.peer_hotkeys[i])) {
-            out_consume = true;
-            if (callbacks_.on_peer_hotkey) callbacks_.on_peer_hotkey(static_cast<int>(i));
+            emit_hotkey(HotkeyActionKind::PeerSwitch, static_cast<int32_t>(i));
             return true;
         }
     }
-    // Failsafe return to local: Ctrl+Alt+Home
-    if (mods == (MOD_CONTROL | MOD_ALT) && vk == VK_HOME) {
-        out_consume = true;
-        if (callbacks_.on_peer_hotkey) callbacks_.on_peer_hotkey(-1);
+    // Failsafe return to local: Ctrl+Alt+Home (never triggered by AltGr)
+    if (!altgr && mods == (MOD_CONTROL | MOD_ALT) && vk == VK_HOME) {
+        emit_hotkey(HotkeyActionKind::PeerSwitch, -1);
         return true;
     }
     return false;
@@ -178,19 +308,18 @@ LRESULT CALLBACK InputHook::ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam
         return CallNextHookEx(nullptr, code, wparam, lparam);
     }
 
-    // Handle interactive hotkey binding for XButton1/2
+    // Handle interactive hotkey binding for XButton1/2 (callback dispatched off-hook)
     if (self->binding_active_.load(std::memory_order_acquire) && wparam == WM_XBUTTONDOWN) {
         const WORD xbtn = HIWORD(ms->mouseData);
         const uint32_t vk = (xbtn == XBUTTON2) ? VK_XBUTTON2 : VK_XBUTTON1;
-        HotkeyBinding hb{self->current_modifiers(), vk};
-        HotkeyCaptureCallback cb;
-        {
-            std::lock_guard<std::mutex> lock(self->bind_mutex_);
-            if (self->binding_active_.exchange(false, std::memory_order_acq_rel)) {
-                cb = std::move(self->bind_cb_);
-            }
+        if (self->binding_active_.exchange(false, std::memory_order_acq_rel)) {
+            CapturedEvent bev{};
+            bev.kind = CapturedEventKind::HotkeyBindComplete;
+            bev.timestamp_us = qpc_now_us();
+            bev.bind_accepted = true;
+            bev.bind_result = HotkeyBinding{self->current_modifiers(), vk};
+            self->push_event(bev, true);
         }
-        if (cb) cb(true, hb);
         return 1;
     }
 
@@ -218,8 +347,7 @@ LRESULT CALLBACK InputHook::ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam
         ev.kind = CapturedEventKind::MouseMoveLL;
         ev.x = ms->pt.x;
         ev.y = ms->pt.y;
-        self->queue_.push(ev);
-        SetEvent(static_cast<HANDLE>(self->wake_event_));
+        self->push_event(ev, false);
         break;
     }
     case WM_LBUTTONDOWN:
@@ -230,7 +358,6 @@ LRESULT CALLBACK InputHook::ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam
     case WM_MBUTTONUP:
     case WM_XBUTTONDOWN:
     case WM_XBUTTONUP: {
-        if (!capturing) break;
         ev.kind = CapturedEventKind::MouseButton;
         ev.x = ms->pt.x;
         ev.y = ms->pt.y;
@@ -248,8 +375,22 @@ LRESULT CALLBACK InputHook::ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam
             ev.button = (xbtn == XBUTTON2) ? 5 : 4;
             ev.down = (wparam == WM_XBUTTONDOWN);
         }
-        self->queue_.push(ev);
-        SetEvent(static_cast<HANDLE>(self->wake_event_));
+
+        if (!capturing) {
+            if (ev.button >= 1 && ev.button < self->local_buttons_down_.size()) {
+                self->local_buttons_down_[ev.button].store(ev.down, std::memory_order_relaxed);
+            }
+            break;
+        }
+
+        // If the button was pressed locally before capture started, let its matching UP pass through locally.
+        if (!ev.down && ev.button >= 1 && ev.button < self->local_buttons_down_.size() &&
+            self->local_buttons_down_[ev.button].load(std::memory_order_relaxed)) {
+            self->local_buttons_down_[ev.button].store(false, std::memory_order_relaxed);
+            return CallNextHookEx(nullptr, code, wparam, lparam);
+        }
+
+        self->push_event(ev, !ev.down);
         return 1;
     }
     case WM_MOUSEWHEEL:
@@ -258,8 +399,7 @@ LRESULT CALLBACK InputHook::ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam
         ev.kind = CapturedEventKind::MouseWheel;
         ev.horizontal = (wparam == WM_MOUSEHWHEEL);
         ev.wheel_delta = static_cast<int16_t>(HIWORD(ms->mouseData)); // Preserves sub-120 smooth deltas
-        self->queue_.push(ev);
-        SetEvent(static_cast<HANDLE>(self->wake_event_));
+        self->push_event(ev, false);
         return 1;
     }
     default:
@@ -281,6 +421,7 @@ LRESULT CALLBACK InputHook::ll_key_proc(int code, WPARAM wparam, LPARAM lparam) 
     }
 
     const bool down = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
+    const bool extended = (kb->flags & LLKHF_EXTENDED) != 0;
     const uint16_t vk = static_cast<uint16_t>(kb->vkCode);
 
     const bool is_mod = (vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_CONTROL ||
@@ -288,23 +429,29 @@ LRESULT CALLBACK InputHook::ll_key_proc(int code, WPARAM wparam, LPARAM lparam) 
                          vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_SHIFT ||
                          vk == VK_LWIN || vk == VK_RWIN);
 
-    if (vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_CONTROL) self->mod_ctrl_.store(down, std::memory_order_relaxed);
-    if (vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU) self->mod_alt_.store(down, std::memory_order_relaxed);
-    if (vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_SHIFT) self->mod_shift_.store(down, std::memory_order_relaxed);
-    if (vk == VK_LWIN || vk == VK_RWIN) self->mod_win_.store(down, std::memory_order_relaxed);
+    if (vk == VK_LCONTROL) self->l_ctrl_.store(down, std::memory_order_relaxed);
+    else if (vk == VK_RCONTROL) self->r_ctrl_.store(down, std::memory_order_relaxed);
+    else if (vk == VK_CONTROL) (extended ? self->r_ctrl_ : self->l_ctrl_).store(down, std::memory_order_relaxed);
+    else if (vk == VK_LMENU) self->l_alt_.store(down, std::memory_order_relaxed);
+    else if (vk == VK_RMENU) self->r_alt_.store(down, std::memory_order_relaxed);
+    else if (vk == VK_MENU) (extended ? self->r_alt_ : self->l_alt_).store(down, std::memory_order_relaxed);
+    else if (vk == VK_LSHIFT) self->l_shift_.store(down, std::memory_order_relaxed);
+    else if (vk == VK_RSHIFT) self->r_shift_.store(down, std::memory_order_relaxed);
+    else if (vk == VK_SHIFT) self->l_shift_.store(down, std::memory_order_relaxed);
+    else if (vk == VK_LWIN) self->l_win_.store(down, std::memory_order_relaxed);
+    else if (vk == VK_RWIN) self->r_win_.store(down, std::memory_order_relaxed);
 
-    // Interactive hotkey binding mode
+    // Interactive hotkey binding mode (dispatched off-hook)
     if (self->binding_active_.load(std::memory_order_acquire) && down && !is_mod) {
         const bool accepted = (vk != VK_ESCAPE);
-        HotkeyBinding hb{self->current_modifiers(), accepted ? vk : 0u};
-        HotkeyCaptureCallback cb;
-        {
-            std::lock_guard<std::mutex> lock(self->bind_mutex_);
-            if (self->binding_active_.exchange(false, std::memory_order_acq_rel)) {
-                cb = std::move(self->bind_cb_);
-            }
+        if (self->binding_active_.exchange(false, std::memory_order_acq_rel)) {
+            CapturedEvent bev{};
+            bev.kind = CapturedEventKind::HotkeyBindComplete;
+            bev.timestamp_us = qpc_now_us();
+            bev.bind_accepted = accepted;
+            bev.bind_result = HotkeyBinding{self->current_modifiers(), accepted ? vk : 0u};
+            self->push_event(bev, true);
         }
-        if (cb) cb(accepted, hb);
         return 1;
     }
 
@@ -316,6 +463,16 @@ LRESULT CALLBACK InputHook::ll_key_proc(int code, WPARAM wparam, LPARAM lparam) 
     }
 
     if (!capturing) {
+        if (vk < self->local_keys_down_.size()) {
+            self->local_keys_down_[vk].store(down, std::memory_order_relaxed);
+        }
+        return CallNextHookEx(nullptr, code, wparam, lparam);
+    }
+
+    // If key was pressed locally before remote capture engaged, let matching UP pass through locally
+    if (!down && vk < self->local_keys_down_.size() &&
+        self->local_keys_down_[vk].load(std::memory_order_relaxed)) {
+        self->local_keys_down_[vk].store(false, std::memory_order_relaxed);
         return CallNextHookEx(nullptr, code, wparam, lparam);
     }
 
@@ -323,11 +480,16 @@ LRESULT CALLBACK InputHook::ll_key_proc(int code, WPARAM wparam, LPARAM lparam) 
     ev.kind = CapturedEventKind::Key;
     ev.timestamp_us = qpc_now_us();
     ev.vk_code = vk;
-    ev.scan_code = static_cast<uint16_t>(kb->scanCode);
+    if (vk == VK_PACKET) {
+        ev.unicode_char = static_cast<uint32_t>(kb->scanCode);
+        ev.scan_code = 0;
+    } else {
+        ev.scan_code = static_cast<uint16_t>(kb->scanCode);
+        ev.unicode_char = 0;
+    }
     ev.down = down;
-    ev.extended = (kb->flags & LLKHF_EXTENDED) != 0;
-    self->queue_.push(ev);
-    SetEvent(static_cast<HANDLE>(self->wake_event_));
+    ev.extended = extended;
+    self->push_event(ev, !down);
     return 1;
 }
 
@@ -335,58 +497,166 @@ LRESULT CALLBACK InputHook::raw_wnd_proc(void* hwnd_ptr, unsigned int msg, uintp
     HWND hwnd = static_cast<HWND>(hwnd_ptr);
     auto* self = instance_;
 
-    // Track Precision Touchpad multi-finger swipes via HID / WM_POINTER when remote capture is active
-    static uint64_t s_last_gesture_us = 0;
-    static float s_hid_dx = 0.0f;
-    static float s_hid_dy = 0.0f;
-    static int s_hid_fingers = 0;
-
     if (msg == WM_INPUT && self && self->remote_capture_.load(std::memory_order_acquire)) {
+        if (self->reset_raw_tracking_.exchange(false, std::memory_order_acq_rel)) {
+            self->hid_dx_ = 0.0f;
+            self->hid_dy_ = 0.0f;
+            self->hid_fingers_ = 0;
+            self->hid_has_prev_xy_ = false;
+            self->raw_abs_valid_ = false;
+        }
+
         UINT sz = 0;
         GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
-        if (sz > 0 && sz <= 512) {
-            uint8_t buf[512]{};
+        if (sz > 0 && sz <= 1024) {
+            uint8_t buf[1024]{};
             if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
                 const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
                 if (raw->header.dwType == RIM_TYPEMOUSE) {
                     const RAWMOUSE& rm = raw->data.mouse;
-                    if ((rm.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (rm.lLastX != 0 || rm.lLastY != 0)) {
-                        CapturedEvent ev{};
-                        ev.kind = CapturedEventKind::MouseRawDelta;
-                        ev.timestamp_us = qpc_now_us();
-                        ev.dx = rm.lLastX;
-                        ev.dy = rm.lLastY;
-                        self->queue_.push(ev);
-                        SetEvent(static_cast<HANDLE>(self->wake_event_));
+                    if (raw->header.hDevice != nullptr && rm.ulExtraInformation != kInjectedInputTag) {
+                        int32_t rel_dx = 0;
+                        int32_t rel_dy = 0;
+                        bool emit_delta = false;
+
+                        if ((rm.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) {
+                            const bool vdesk = (rm.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+                            const int w = std::max(1, GetSystemMetrics(vdesk ? SM_CXVIRTUALSCREEN : SM_CXSCREEN));
+                            const int h = std::max(1, GetSystemMetrics(vdesk ? SM_CYVIRTUALSCREEN : SM_CYSCREEN));
+                            const int32_t px = static_cast<int32_t>(std::llround(
+                                (static_cast<double>(rm.lLastX) * static_cast<double>(w - 1)) / 65535.0));
+                            const int32_t py = static_cast<int32_t>(std::llround(
+                                (static_cast<double>(rm.lLastY) * static_cast<double>(h - 1)) / 65535.0));
+                            if (self->raw_abs_valid_) {
+                                rel_dx = px - self->raw_abs_last_x_;
+                                rel_dy = py - self->raw_abs_last_y_;
+                                emit_delta = (rel_dx != 0 || rel_dy != 0);
+                            }
+                            self->raw_abs_last_x_ = px;
+                            self->raw_abs_last_y_ = py;
+                            self->raw_abs_valid_ = true;
+                        } else {
+                            self->raw_abs_valid_ = false;
+                            rel_dx = rm.lLastX;
+                            rel_dy = rm.lLastY;
+                            emit_delta = (rel_dx != 0 || rel_dy != 0);
+                        }
+
+                        if (emit_delta) {
+                            CapturedEvent ev{};
+                            ev.kind = CapturedEventKind::MouseRawDelta;
+                            ev.timestamp_us = qpc_now_us();
+                            ev.dx = rel_dx;
+                            ev.dy = rel_dy;
+                            self->push_event(ev, false);
+                        }
                     }
-                } else if (raw->header.dwType == RIM_TYPEHID && self->settings_.touchpad_gestures_enabled) {
-                    // Heuristic multi-contact PTP report analysis (contact count in byte 1/2, delta in X/Y)
+                } else if (raw->header.dwType == RIM_TYPEHID &&
+                           raw->header.hDevice != nullptr &&
+                           self->settings_.touchpad_gestures_enabled) {
                     const auto& hid = raw->data.hid;
-                    if (hid.dwSizeHid >= 8 && hid.dwCount >= 1) {
-                        const uint8_t contact_cnt = hid.bRawData[1] & 0x0F;
-                        if (contact_cnt >= 3 && contact_cnt <= 5) {
-                            const int16_t raw_x = static_cast<int16_t>(hid.bRawData[2] | (hid.bRawData[3] << 8));
-                            const int16_t raw_y = static_cast<int16_t>(hid.bRawData[4] | (hid.bRawData[5] << 8));
-                            s_hid_fingers = contact_cnt;
-                            s_hid_dx += static_cast<float>(raw_x) * 0.02f;
-                            s_hid_dy += static_cast<float>(raw_y) * 0.02f;
+                    const size_t min_hdr = offsetof(RAWINPUT, data) + offsetof(RAWHID, bRawData);
+                    if (sz >= min_hdr &&
+                        hid.dwSizeHid >= 8 &&
+                        hid.dwCount >= 1 &&
+                        static_cast<size_t>(hid.dwSizeHid) * static_cast<size_t>(hid.dwCount) <= (sz - min_hdr)) {
+
+                        if (self->hid_last_dev_ != raw->header.hDevice) {
+                            self->hid_last_dev_ = raw->header.hDevice;
+                            self->hid_preparsed_.clear();
+                            UINT ppd_sz = 0;
+                            if (GetRawInputDeviceInfoW(raw->header.hDevice, RIDI_PREPARSEDDATA, nullptr, &ppd_sz) == 0 &&
+                                ppd_sz > 0 && ppd_sz <= 65536) {
+                                self->hid_preparsed_.resize(ppd_sz);
+                                if (GetRawInputDeviceInfoW(raw->header.hDevice, RIDI_PREPARSEDDATA,
+                                                           self->hid_preparsed_.data(), &ppd_sz) == static_cast<UINT>(-1)) {
+                                    self->hid_preparsed_.clear();
+                                }
+                            }
+                        }
+
+                        bool parsed_via_hidp = false;
+                        if (!self->hid_preparsed_.empty()) {
+                            auto* ppd = reinterpret_cast<PHIDP_PREPARSED_DATA>(self->hid_preparsed_.data());
+                            HIDP_CAPS caps{};
+                            if (HidP_GetCaps(ppd, &caps) == HIDP_STATUS_SUCCESS &&
+                                caps.InputReportByteLength > 0 &&
+                                hid.dwSizeHid >= caps.InputReportByteLength) {
+                                const PCHAR report = reinterpret_cast<PCHAR>(const_cast<BYTE*>(hid.bRawData));
+                                const ULONG report_len = hid.dwSizeHid;
+                                ULONG contact_cnt_val = 0;
+                                if (HidP_GetUsageValue(HidP_Input, 0x0D, 0, 0x54, &contact_cnt_val,
+                                                       ppd, report, report_len) == HIDP_STATUS_SUCCESS) {
+                                    parsed_via_hidp = true;
+                                    if (contact_cnt_val >= 3 && contact_cnt_val <= 5) {
+                                        ULONG x_val = 0;
+                                        ULONG y_val = 0;
+                                        bool got_xy =
+                                            (HidP_GetUsageValue(HidP_Input, 0x01, 1, 0x30, &x_val,
+                                                                ppd, report, report_len) == HIDP_STATUS_SUCCESS &&
+                                             HidP_GetUsageValue(HidP_Input, 0x01, 1, 0x31, &y_val,
+                                                                ppd, report, report_len) == HIDP_STATUS_SUCCESS);
+                                        if (!got_xy) {
+                                            got_xy =
+                                                (HidP_GetUsageValue(HidP_Input, 0x01, 0, 0x30, &x_val,
+                                                                    ppd, report, report_len) == HIDP_STATUS_SUCCESS &&
+                                                 HidP_GetUsageValue(HidP_Input, 0x01, 0, 0x31, &y_val,
+                                                                    ppd, report, report_len) == HIDP_STATUS_SUCCESS);
+                                        }
+                                        if (got_xy) {
+                                            const int32_t cur_x = static_cast<int32_t>(x_val);
+                                            const int32_t cur_y = static_cast<int32_t>(y_val);
+                                            if (self->hid_has_prev_xy_ &&
+                                                self->hid_fingers_ == static_cast<int>(contact_cnt_val)) {
+                                                self->hid_dx_ += static_cast<float>(cur_x - self->hid_prev_x_) * 0.1f;
+                                                self->hid_dy_ += static_cast<float>(cur_y - self->hid_prev_y_) * 0.1f;
+                                            }
+                                            self->hid_prev_x_ = cur_x;
+                                            self->hid_prev_y_ = cur_y;
+                                            self->hid_has_prev_xy_ = true;
+                                            self->hid_fingers_ = static_cast<int>(contact_cnt_val);
+                                        }
+                                    } else {
+                                        self->hid_dx_ = 0.0f;
+                                        self->hid_dy_ = 0.0f;
+                                        self->hid_fingers_ = 0;
+                                        self->hid_has_prev_xy_ = false;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!parsed_via_hidp) {
+                            const uint8_t contact_cnt = hid.bRawData[1] & 0x0F;
+                            if (contact_cnt >= 3 && contact_cnt <= 5) {
+                                const int16_t raw_x = static_cast<int16_t>(hid.bRawData[2] | (hid.bRawData[3] << 8));
+                                const int16_t raw_y = static_cast<int16_t>(hid.bRawData[4] | (hid.bRawData[5] << 8));
+                                self->hid_fingers_ = contact_cnt;
+                                self->hid_dx_ += static_cast<float>(raw_x) * 0.02f;
+                                self->hid_dy_ += static_cast<float>(raw_y) * 0.02f;
+                            } else {
+                                self->hid_dx_ = 0.0f;
+                                self->hid_dy_ = 0.0f;
+                                self->hid_fingers_ = 0;
+                            }
+                        }
+
+                        if (self->hid_fingers_ >= 3) {
                             const uint64_t now = qpc_now_us();
                             TouchpadGestureType g{};
-                            if ((now - s_last_gesture_us > 450'000ULL) &&
-                                classify_touchpad_swipe(s_hid_fingers, s_hid_dx, s_hid_dy, g)) {
-                                s_last_gesture_us = now;
-                                s_hid_dx = s_hid_dy = 0.0f;
-                                s_hid_fingers = 0;
+                            if ((now - self->hid_last_gesture_us_ > 450'000ULL) &&
+                                classify_touchpad_swipe(self->hid_fingers_, self->hid_dx_, self->hid_dy_, g)) {
+                                self->hid_last_gesture_us_ = now;
+                                self->hid_dx_ = 0.0f;
+                                self->hid_dy_ = 0.0f;
+                                self->hid_fingers_ = 0;
+                                self->hid_has_prev_xy_ = false;
                                 CapturedEvent gev{};
                                 gev.kind = CapturedEventKind::TouchpadGesture;
                                 gev.timestamp_us = now;
                                 gev.gesture = g;
-                                self->queue_.push(gev);
-                                SetEvent(static_cast<HANDLE>(self->wake_event_));
+                                self->push_event(gev, false);
                             }
-                        } else {
-                            s_hid_dx = s_hid_dy = 0.0f;
-                            s_hid_fingers = 0;
                         }
                     }
                 }
@@ -426,14 +696,24 @@ void InputHook::hook_thread_proc() {
     HHOOK mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, reinterpret_cast<HOOKPROC>(ll_mouse_proc), nullptr, 0);
     HHOOK key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, reinterpret_cast<HOOKPROC>(ll_key_proc), nullptr, 0);
 
-    if (!mouse_hook || !key_hook) {
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+    const bool ok = (mouse_hook != nullptr && key_hook != nullptr);
+    if (!ok) {
         log_error("InputHook: failed to install global hooks");
     }
 
-    MSG msg{};
-    while (running_ && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    hooks_ready_ok_.store(ok, std::memory_order_release);
+    if (ready_event_) {
+        SetEvent(static_cast<HANDLE>(ready_event_));
+    }
+
+    if (ok) {
+        while (running_ && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 
     if (mouse_hook) UnhookWindowsHookEx(mouse_hook);
@@ -443,6 +723,7 @@ void InputHook::hook_thread_proc() {
 }
 
 void InputHook::dispatch_thread_proc() {
+    TimePeriodGuard timer_res(1);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     bool has_last_ll = false;
@@ -544,7 +825,15 @@ void InputHook::dispatch_thread_proc() {
                 break;
             case CapturedEventKind::Key:
                 flush_moves();
-                if (callbacks_.on_key) {
+                if (callbacks_.on_key_msg) {
+                    KeyEventMsg msg;
+                    msg.vk_code = ev.vk_code;
+                    msg.scan_code = ev.scan_code;
+                    msg.down = ev.down;
+                    msg.extended = ev.extended;
+                    msg.unicode_char = ev.unicode_char;
+                    callbacks_.on_key_msg(msg);
+                } else if (callbacks_.on_key) {
                     callbacks_.on_key(ev.vk_code, ev.scan_code, ev.down, ev.extended);
                 }
                 break;
@@ -554,6 +843,41 @@ void InputHook::dispatch_thread_proc() {
                     callbacks_.on_touchpad_gesture(ev.gesture);
                 }
                 break;
+            case CapturedEventKind::HotkeyTrigger:
+                flush_moves();
+                switch (ev.hotkey_action) {
+                case HotkeyActionKind::CursorLock:
+                    if (callbacks_.on_toggle_cursor_lock) callbacks_.on_toggle_cursor_lock();
+                    break;
+                case HotkeyActionKind::GamingMode:
+                    if (callbacks_.on_toggle_gaming_mode) callbacks_.on_toggle_gaming_mode();
+                    break;
+                case HotkeyActionKind::LockAll:
+                    if (callbacks_.on_lock_all_hotkey) callbacks_.on_lock_all_hotkey();
+                    break;
+                case HotkeyActionKind::PeerSwitch:
+                    if (callbacks_.on_peer_hotkey) callbacks_.on_peer_hotkey(ev.peer_index);
+                    break;
+                case HotkeyActionKind::None:
+                    break;
+                }
+                break;
+            case CapturedEventKind::MicPtt:
+                if (callbacks_.on_mic_ptt) {
+                    callbacks_.on_mic_ptt(ev.down);
+                }
+                break;
+            case CapturedEventKind::HotkeyBindComplete: {
+                HotkeyCaptureCallback cb;
+                {
+                    std::lock_guard<std::mutex> lock(bind_mutex_);
+                    cb = std::move(bind_cb_);
+                }
+                if (cb) {
+                    cb(ev.bind_accepted, ev.bind_result);
+                }
+                break;
+            }
             }
         }
 
