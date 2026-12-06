@@ -4,8 +4,6 @@
 
 Ultra-low-latency, peer-to-peer **Windows Software KVM & LAN Audio Matrix** written in **C++20** with native Win32, WASAPI, CNG, WIC, OLE, and DirectX 11 APIs. Engineered to eliminate the latency spikes, key transposition bugs, rigid topologies, and lack of audio sharing found in legacy tools.
 
-![DeskLink Demo](docs/assets/demo.gif)
-
 ---
 
 ## Architecture Overview

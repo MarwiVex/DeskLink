@@ -4,8 +4,6 @@
 
 **KVM por software y Matriz de Audio LAN para Windows** de ultra baja latencia y arquitectura peer-to-peer, escrito en **C++20** con APIs nativas Win32, WASAPI, CNG, WIC, OLE y DirectX 11. Diseñado para eliminar picos de latencia, teclas atascadas, topologías rígidas y la falta de audio compartido de herramientas heredadas.
 
-![Demo de DeskLink](docs/assets/demo.gif)
-
 ---
 
 ## Resumen de Arquitectura
