@@ -11,6 +11,7 @@
 #include "input/input_injector.h"
 #include "common/types.h"
 #include "service/session_agent.h"
+#include "service/win_service.h"
 
 #include <algorithm>
 #include <cmath>
@@ -126,6 +127,11 @@ void InputInjector::release_all_keys() {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        release_gen_.fetch_add(1, std::memory_order_release);
+        while (!queue_.empty()) {
+            queue_.pop();
+        }
+
         for (const auto& hk : tracker_.held_keys()) {
             INPUT in{};
             in.type = INPUT_KEYBOARD;
@@ -164,7 +170,8 @@ void InputInjector::release_all_keys() {
             INPUT in{};
             in.type = INPUT_KEYBOARD;
             in.ki.wVk = vk;
-            in.ki.dwFlags = KEYEVENTF_KEYUP;
+            const bool is_ext = (vk == VK_RCONTROL || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN);
+            in.ki.dwFlags = KEYEVENTF_KEYUP | (is_ext ? KEYEVENTF_EXTENDEDKEY : 0);
             in.ki.dwExtraInfo = kInjectedInputTag;
             inputs.push_back(in);
         }
@@ -184,22 +191,25 @@ LockKeysStateMsg InputInjector::read_local_lock_keys() {
 }
 
 bool InputInjector::trigger_sas() {
-    if (SessionAgent::try_send_sas()) return true;
-    SendSAS(FALSE);
-    return true;
+    return WinService::trigger_sas_via_service();
 }
 
 void InputInjector::worker_loop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     while (running_) {
         std::queue<InjectCommand> local_q;
+        uint64_t batch_gen = 0;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [&]() { return !running_ || !queue_.empty(); });
             if (!running_ && queue_.empty()) break;
+            batch_gen = release_gen_.load(std::memory_order_acquire);
             std::swap(local_q, queue_);
         }
         while (!local_q.empty()) {
+            if (!running_ || release_gen_.load(std::memory_order_acquire) != batch_gen) {
+                break;
+            }
             apply_command(local_q.front());
             local_q.pop();
         }
@@ -327,6 +337,19 @@ void InputInjector::apply_command(const InjectCommand& cmd) {
             in.mi.dwExtraInfo = kInjectedInputTag;
             dispatch_inputs(&in, 1);
         } else if constexpr (std::is_same_v<T, KeyEventMsg>) {
+            if (msg.unicode_char != 0 || msg.vk_code == VK_PACKET) {
+                const WORD uc = static_cast<WORD>(msg.unicode_char != 0 ? msg.unicode_char : msg.scan_code);
+                if (uc != 0) {
+                    INPUT in{};
+                    in.type = INPUT_KEYBOARD;
+                    in.ki.wVk = 0;
+                    in.ki.wScan = uc;
+                    in.ki.dwFlags = KEYEVENTF_UNICODE | (msg.down ? 0 : KEYEVENTF_KEYUP);
+                    in.ki.dwExtraInfo = kInjectedInputTag;
+                    dispatch_inputs(&in, 1);
+                }
+                return;
+            }
             const bool is_media_or_vk_only = (msg.scan_code == 0) ||
                 (msg.vk_code >= VK_BROWSER_BACK && msg.vk_code <= VK_LAUNCH_APP2) ||
                 msg.vk_code == VK_LWIN || msg.vk_code == VK_RWIN;

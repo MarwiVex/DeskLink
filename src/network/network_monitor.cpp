@@ -26,30 +26,40 @@ bool SystemEventMonitor::start(SystemEventCallbacks callbacks) {
     stop();
     callbacks_ = std::move(callbacks);
     instance_ = this;
-    running_ = true;
+    thread_id_.store(0, std::memory_order_release);
+    running_.store(true, std::memory_order_release);
+
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ready_event_ = ev;
 
     NotifyIpInterfaceChange(AF_UNSPEC,
                             reinterpret_cast<PIPINTERFACE_CHANGE_CALLBACK>(ip_change_callback),
                             this, FALSE, &ip_notify_handle_);
 
     worker_ = std::thread(&SystemEventMonitor::thread_proc, this);
+    if (ev != nullptr) {
+        WaitForSingleObject(ev, INFINITE);
+        CloseHandle(ev);
+        ready_event_ = nullptr;
+    }
     return true;
 }
 
 void SystemEventMonitor::stop() {
-    running_ = false;
+    running_.store(false, std::memory_order_release);
     if (ip_notify_handle_) {
         CancelMibChangeNotify2(ip_notify_handle_);
         ip_notify_handle_ = nullptr;
     }
-    if (thread_id_ != 0) {
-        PostThreadMessageW(thread_id_, WM_QUIT, 0, 0);
+    const unsigned long tid = thread_id_.load(std::memory_order_acquire);
+    if (tid != 0) {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
     }
     if (worker_.joinable()) {
         worker_.join();
     }
     hwnd_ = nullptr;
-    thread_id_ = 0;
+    thread_id_.store(0, std::memory_order_release);
     if (instance_ == this) instance_ = nullptr;
 }
 
@@ -81,7 +91,11 @@ LRESULT CALLBACK SystemEventMonitor::wnd_proc(void* hwnd_ptr, unsigned int msg, 
 }
 
 void SystemEventMonitor::thread_proc() {
-    thread_id_ = GetCurrentThreadId();
+    thread_id_.store(GetCurrentThreadId(), std::memory_order_release);
+
+    // Force Win32 message queue creation before signaling ready_event_
+    MSG init_msg{};
+    PeekMessageW(&init_msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -95,8 +109,12 @@ void SystemEventMonitor::thread_proc() {
                                 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
     hwnd_ = hwnd;
 
+    if (ready_event_) {
+        SetEvent(static_cast<HANDLE>(ready_event_));
+    }
+
     MSG msg{};
-    while (running_ && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (running_.load(std::memory_order_acquire) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

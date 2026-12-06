@@ -1,7 +1,7 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <vector>
 
@@ -9,6 +9,7 @@ namespace desklink {
 
 /**
  * Adaptive jitter buffer with fractional linear resampling for clock-drift compensation.
+ * Pre-allocated circular ring buffer ensures zero heap allocations in Pro Audio callbacks.
  * Prevents buffer underruns/overruns and eliminates clicks/pops across independent PC audio clocks.
  */
 class AudioJitterBuffer {
@@ -24,6 +25,7 @@ public:
     double current_depth_ms() const;
     double target_depth_ms() const;
     uint64_t underruns() const;
+    bool is_started() const;
 
 private:
     mutable std::mutex mutex_;
@@ -34,8 +36,15 @@ private:
     double avg_fill_frames_ = 0.0;
     double read_frac_pos_ = 0.0;
 
-    std::deque<float> samples_; // interleaved
-    float last_frame_[8]{};
+    std::vector<float> ring_; // Pre-allocated circular ring buffer (capacity_frames_ * channels_)
+    size_t capacity_frames_ = 0;
+    size_t head_frame_ = 0;
+    size_t tail_frame_ = 0;
+    size_t size_frames_ = 0;
+
+    std::array<float, 8> last_frame_{};
+    size_t fade_out_pos_ = 0;
+    size_t empty_stall_frames_ = 0;
     bool started_ = false;
     uint64_t underrun_count_ = 0;
 };

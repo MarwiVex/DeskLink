@@ -6,6 +6,7 @@
 #endif
 
 #include <windows.h>
+#include <shellscalingapi.h>
 
 #include "input/cursor_overlay.h"
 
@@ -22,7 +23,18 @@ constexpr UINT WM_SHOW_HALO = WM_APP + 42;
 constexpr UINT WM_CAPTURE_BEGIN = WM_APP + 43;
 constexpr UINT WM_CAPTURE_END = WM_APP + 44;
 constexpr UINT WM_PARK_CORNER = WM_APP + 45;
-constexpr int kHaloSize = 96;
+constexpr int kBaseHaloSize = 96;
+
+int get_halo_size_for_point(int32_t x, int32_t y) {
+    POINT pt{x, y};
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    UINT dpi_x = 96;
+    UINT dpi_y = 96;
+    if (mon && SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpi_x, &dpi_y)) && dpi_x > 0) {
+        return std::clamp(static_cast<int>(std::lround(static_cast<double>(kBaseHaloSize) * static_cast<double>(dpi_x) / 96.0)), 64, 384);
+    }
+    return kBaseHaloSize;
+}
 } // namespace
 
 CursorOverlay::~CursorOverlay() {
@@ -32,8 +44,23 @@ CursorOverlay::~CursorOverlay() {
 bool CursorOverlay::start() {
     stop();
     instance_ = this;
+    ready_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ready_event_) {
+        instance_ = nullptr;
+        return false;
+    }
+    ready_ok_.store(false, std::memory_order_release);
     running_ = true;
     worker_ = std::thread(&CursorOverlay::thread_proc, this);
+
+    const DWORD wait_res = WaitForSingleObject(static_cast<HANDLE>(ready_event_), 3000);
+    const bool ok = (wait_res == WAIT_OBJECT_0) && ready_ok_.load(std::memory_order_acquire);
+    if (!ok) {
+        stop();
+        return false;
+    }
+    CloseHandle(static_cast<HANDLE>(ready_event_));
+    ready_event_ = nullptr;
     return true;
 }
 
@@ -48,6 +75,10 @@ void CursorOverlay::stop() {
     if (worker_.joinable()) {
         worker_.join();
     }
+    if (ready_event_) {
+        CloseHandle(static_cast<HANDLE>(ready_event_));
+        ready_event_ = nullptr;
+    }
     halo_hwnd_ = nullptr;
     capture_hwnd_ = nullptr;
     thread_id_ = 0;
@@ -57,7 +88,8 @@ void CursorOverlay::stop() {
 void CursorOverlay::show_halo(int32_t x, int32_t y) {
     if (halo_hwnd_) {
         PostMessageW(static_cast<HWND>(halo_hwnd_), WM_SHOW_HALO,
-                     static_cast<WPARAM>(x), static_cast<LPARAM>(y));
+                     static_cast<WPARAM>(static_cast<intptr_t>(x)),
+                     static_cast<LPARAM>(static_cast<intptr_t>(y)));
     }
 }
 
@@ -69,11 +101,12 @@ void CursorOverlay::begin_cursor_capture() {
 }
 
 void CursorOverlay::end_cursor_capture(int32_t restore_x, int32_t restore_y, bool restore_pos) {
+    restore_x_.store(restore_x, std::memory_order_release);
+    restore_y_.store(restore_y, std::memory_order_release);
     capture_active_.store(false, std::memory_order_release);
     if (capture_hwnd_) {
         PostMessageW(static_cast<HWND>(capture_hwnd_), WM_CAPTURE_END,
-                     restore_pos ? 1 : 0,
-                     MAKELPARAM(static_cast<int16_t>(restore_x), static_cast<int16_t>(restore_y)));
+                     restore_pos ? 1 : 0, 0);
     }
 }
 
@@ -107,9 +140,9 @@ LRESULT CALLBACK CursorOverlay::capture_wnd_proc(void* hwnd_ptr, unsigned int ms
     if (msg == WM_CAPTURE_END) {
         ClipCursor(nullptr);
         ShowWindow(hwnd, SW_HIDE);
-        if (wparam != 0) {
-            const int rx = static_cast<int16_t>(LOWORD(lparam));
-            const int ry = static_cast<int16_t>(HIWORD(lparam));
+        if (wparam != 0 && self) {
+            const int rx = self->restore_x_.load(std::memory_order_acquire);
+            const int ry = self->restore_y_.load(std::memory_order_acquire);
             SetCursorPos(rx, ry);
         }
         return 0;
@@ -147,7 +180,7 @@ void CursorOverlay::thread_proc() {
     HWND hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         wc.lpszClassName, L"", WS_POPUP,
-        0, 0, kHaloSize, kHaloSize,
+        0, 0, kBaseHaloSize, kBaseHaloSize,
         nullptr, nullptr, wc.hInstance, nullptr);
     halo_hwnd_ = hwnd;
 
@@ -158,12 +191,21 @@ void CursorOverlay::thread_proc() {
         nullptr, nullptr, wc.hInstance, nullptr);
     capture_hwnd_ = cap_hwnd;
 
-    auto render_halo = [&](int32_t cx, int32_t cy, float progress) {
-        if (!hwnd) return;
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+    const bool ready = (hwnd != nullptr && cap_hwnd != nullptr);
+    ready_ok_.store(ready, std::memory_order_release);
+    if (ready_event_) {
+        SetEvent(static_cast<HANDLE>(ready_event_));
+    }
+
+    auto render_halo = [&](int32_t cx, int32_t cy, float progress, int halo_size) {
+        if (!hwnd || halo_size <= 0) return;
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = kHaloSize;
-        bmi.bmiHeader.biHeight = -kHaloSize;
+        bmi.bmiHeader.biWidth = halo_size;
+        bmi.bmiHeader.biHeight = -halo_size;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
@@ -174,28 +216,30 @@ void CursorOverlay::thread_proc() {
         HBITMAP bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
         if (bmp && bits) {
             auto* px = static_cast<uint32_t*>(bits);
-            const float half = kHaloSize * 0.5f;
-            const float radius = 14.0f + progress * 26.0f;
+            const float scale = static_cast<float>(halo_size) / static_cast<float>(kBaseHaloSize);
+            const float half = static_cast<float>(halo_size) * 0.5f;
+            const float radius = (14.0f + progress * 26.0f) * scale;
+            const float sigma = 3.2f * scale;
             const float alpha_scale = (1.0f - progress);
-            for (int y = 0; y < kHaloSize; ++y) {
-                for (int x = 0; x < kHaloSize; ++x) {
-                    const float dx = (x + 0.5f) - half;
-                    const float dy = (y + 0.5f) - half;
+            for (int y = 0; y < halo_size; ++y) {
+                for (int x = 0; x < halo_size; ++x) {
+                    const float dx = (static_cast<float>(x) + 0.5f) - half;
+                    const float dy = (static_cast<float>(y) + 0.5f) - half;
                     const float d = std::sqrt(dx * dx + dy * dy);
-                    const float ring = std::exp(-std::pow((d - radius) / 3.2f, 2.0f));
+                    const float ring = std::exp(-std::pow((d - radius) / sigma, 2.0f));
                     const uint8_t a = static_cast<uint8_t>(std::clamp(ring * alpha_scale * 220.0f, 0.0f, 255.0f));
                     const uint8_t r = static_cast<uint8_t>((56 * a) / 255);
                     const uint8_t g = static_cast<uint8_t>((189 * a) / 255);
                     const uint8_t b = static_cast<uint8_t>((248 * a) / 255);
-                    px[y * kHaloSize + x] = (static_cast<uint32_t>(a) << 24) |
+                    px[y * halo_size + x] = (static_cast<uint32_t>(a) << 24) |
                                             (static_cast<uint32_t>(r) << 16) |
                                             (static_cast<uint32_t>(g) << 8) |
                                             static_cast<uint32_t>(b);
                 }
             }
             HGDIOBJ old = SelectObject(mem_dc, bmp);
-            POINT pt_dst{cx - kHaloSize / 2, cy - kHaloSize / 2};
-            SIZE sz{kHaloSize, kHaloSize};
+            POINT pt_dst{cx - halo_size / 2, cy - halo_size / 2};
+            SIZE sz{halo_size, halo_size};
             POINT pt_src{0, 0};
             BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
             UpdateLayeredWindow(hwnd, screen_dc, &pt_dst, &sz, mem_dc, &pt_src, 0, &bf, ULW_ALPHA);
@@ -208,18 +252,19 @@ void CursorOverlay::thread_proc() {
 
     bool animating = false;
     int32_t anim_x = 0, anim_y = 0;
+    int anim_halo_size = kBaseHaloSize;
     uint64_t anim_start_tick = 0;
 
-    MSG msg{};
-    while (running_) {
+    while (running_ && ready) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 running_ = false;
                 break;
             }
             if (msg.message == WM_SHOW_HALO) {
-                anim_x = static_cast<int32_t>(msg.wParam);
-                anim_y = static_cast<int32_t>(msg.lParam);
+                anim_x = static_cast<int32_t>(static_cast<intptr_t>(msg.wParam));
+                anim_y = static_cast<int32_t>(static_cast<intptr_t>(msg.lParam));
+                anim_halo_size = get_halo_size_for_point(anim_x, anim_y);
                 anim_start_tick = GetTickCount64();
                 animating = true;
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -236,7 +281,7 @@ void CursorOverlay::thread_proc() {
                 animating = false;
                 ShowWindow(hwnd, SW_HIDE);
             } else {
-                render_halo(anim_x, anim_y, static_cast<float>(elapsed) / 340.0f);
+                render_halo(anim_x, anim_y, static_cast<float>(elapsed) / 340.0f, anim_halo_size);
                 Sleep(16);
                 continue;
             }

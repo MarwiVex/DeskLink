@@ -7,6 +7,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <mswsock.h>
 #include <windows.h>
 
@@ -80,6 +81,22 @@ void configure_tcp_low_latency(uintptr_t sock_val, bool nodelay) {
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&flag), sizeof(flag));
     BOOL keepalive = TRUE;
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
+
+    DWORD snd_timeout_ms = 2000;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&snd_timeout_ms), sizeof(snd_timeout_ms));
+
+    tcp_keepalive ka{};
+    ka.onoff = 1;
+    ka.keepalivetime = 5000;
+    ka.keepaliveinterval = 1000;
+    DWORD bytes_ret = 0;
+    WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &bytes_ret, nullptr, nullptr);
+}
+
+void set_tcp_recv_timeout(uintptr_t sock_val, uint32_t ms) {
+    SOCKET s = static_cast<SOCKET>(sock_val);
+    DWORD timeout_ms = static_cast<DWORD>(ms);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
 }
 
 void configure_udp_socket(uintptr_t sock_val, bool dscp_qos, bool is_ipv6) {
@@ -192,19 +209,46 @@ bool resolve_endpoint(const std::string& host_or_ip, uint16_t port,
         return false;
     }
 
-    if (res->ai_family == AF_INET && prefer_dualstack_v6_socket) {
-        // Map IPv4 -> ::ffff:a.b.c.d for AF_INET6 dual-stack UDP socket
-        auto* sin4 = reinterpret_cast<const sockaddr_in*>(res->ai_addr);
-        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out_ss);
-        sin6->sin6_family = AF_INET6;
-        sin6->sin6_port = sin4->sin_port;
-        sin6->sin6_addr.u.Byte[10] = 0xFF;
-        sin6->sin6_addr.u.Byte[11] = 0xFF;
-        std::memcpy(&sin6->sin6_addr.u.Byte[12], &sin4->sin_addr, 4);
-        out_len = sizeof(sockaddr_in6);
+    const addrinfo* chosen = nullptr;
+    if (prefer_dualstack_v6_socket) {
+        for (const addrinfo* p = res; p != nullptr; p = p->ai_next) {
+            if (p->ai_family == AF_INET6) {
+                chosen = p;
+                break;
+            }
+        }
+        if (!chosen) {
+            for (const addrinfo* p = res; p != nullptr; p = p->ai_next) {
+                if (p->ai_family == AF_INET) {
+                    chosen = p;
+                    break;
+                }
+            }
+        }
     } else {
-        std::memcpy(&out_ss, res->ai_addr, res->ai_addrlen);
-        out_len = static_cast<int>(res->ai_addrlen);
+        for (const addrinfo* p = res; p != nullptr; p = p->ai_next) {
+            if (p->ai_family == AF_INET) {
+                chosen = p;
+                break;
+            }
+        }
+    }
+
+    if (chosen) {
+        if (chosen->ai_family == AF_INET && prefer_dualstack_v6_socket) {
+            // Map IPv4 -> ::ffff:a.b.c.d for AF_INET6 dual-stack UDP socket
+            auto* sin4 = reinterpret_cast<const sockaddr_in*>(chosen->ai_addr);
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out_ss);
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_port = sin4->sin_port;
+            sin6->sin6_addr.u.Byte[10] = 0xFF;
+            sin6->sin6_addr.u.Byte[11] = 0xFF;
+            std::memcpy(&sin6->sin6_addr.u.Byte[12], &sin4->sin_addr, 4);
+            out_len = sizeof(sockaddr_in6);
+        } else {
+            std::memcpy(&out_ss, chosen->ai_addr, chosen->ai_addrlen);
+            out_len = static_cast<int>(chosen->ai_addrlen);
+        }
     }
 
     freeaddrinfo(res);
@@ -227,8 +271,42 @@ uintptr_t connect_tcp_endpoint(const std::string& host_or_ip, uint16_t port) {
     for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
         SOCKET s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (s == INVALID_SOCKET) continue;
-        configure_tcp_low_latency(static_cast<uintptr_t>(s), true);
-        if (connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
+
+        u_long nonblock = 1;
+        ioctlsocket(s, FIONBIO, &nonblock);
+
+        bool ok = false;
+        const int rc = connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen));
+        if (rc == 0) {
+            ok = true;
+        } else {
+            const int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
+                fd_set write_fds{};
+                fd_set except_fds{};
+                FD_ZERO(&write_fds);
+                FD_ZERO(&except_fds);
+                FD_SET(s, &write_fds);
+                FD_SET(s, &except_fds);
+                timeval tv{};
+                tv.tv_sec = 3;
+                tv.tv_usec = 0;
+                const int sel = select(0, nullptr, &write_fds, &except_fds, &tv);
+                if (sel > 0 && FD_ISSET(s, &write_fds) && !FD_ISSET(s, &except_fds)) {
+                    int so_err = 0;
+                    int optlen = sizeof(so_err);
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &optlen) == 0 &&
+                        so_err == 0) {
+                        ok = true;
+                    }
+                }
+            }
+        }
+
+        if (ok) {
+            u_long blocking = 0;
+            ioctlsocket(s, FIONBIO, &blocking);
+            configure_tcp_low_latency(static_cast<uintptr_t>(s), true);
             connected = static_cast<uintptr_t>(s);
             break;
         }
@@ -253,7 +331,13 @@ std::string sockaddr_to_ip(const sockaddr* sa) {
             if (inet_ntop(AF_INET, &v4, buf, sizeof(buf))) return buf;
         }
         char buf[INET6_ADDRSTRLEN]{};
-        if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) return buf;
+        if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) {
+            std::string ip(buf);
+            if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) && sin6->sin6_scope_id != 0) {
+                ip += "%" + std::to_string(sin6->sin6_scope_id);
+            }
+            return ip;
+        }
     }
     return {};
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -25,6 +26,8 @@ struct SessionKeys {
  */
 class ReplayWindow {
 public:
+    bool would_accept(uint64_t seq, bool allow_out_of_order) const;
+    void commit(uint64_t seq, bool allow_out_of_order);
     bool check_and_update(uint64_t seq, bool allow_out_of_order);
     void reset();
 
@@ -139,7 +142,7 @@ private:
     std::array<uint8_t, 4> rx_salt_{};
     ReplayWindow udp_replay_;
     ReplayWindow tcp_replay_;
-    bool ready_ = false;
+    std::atomic<bool> ready_{false};
 };
 
 } // namespace desklink

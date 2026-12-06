@@ -1,8 +1,11 @@
 #include "ui/ui_window.h"
+#include "ui/i18n.h"
 #include "common/win_utils.h"
 
 #include <imgui.h>
 
+#include <algorithm>
+#include <cstdio>
 #include <mutex>
 
 namespace desklink {
@@ -35,7 +38,10 @@ void UiWindow::render_tab_input() {
                 default:
                     if (g_bind_state.active_slot >= 100) {
                         const size_t idx = static_cast<size_t>(g_bind_state.active_slot - 100);
-                        if (idx < cfg.input.peer_hotkeys.size()) {
+                        if (idx < 9) {
+                            if (cfg.input.peer_hotkeys.size() <= idx) {
+                                cfg.input.peer_hotkeys.resize(9);
+                            }
                             cfg.input.peer_hotkeys[idx] = g_bind_state.binding;
                         }
                     }
@@ -48,50 +54,55 @@ void UiWindow::render_tab_input() {
         }
     }
 
-    ImGui::SeparatorText("Mouse, Touchpad & Polling Rate Optimization");
+    ImGui::SeparatorText(tr("input.sec_mouse"));
     int coalesce_us = static_cast<int>(cfg.input.mouse_coalesce_us);
-    if (ImGui::SliderInt("High-Polling Coalescing Window (us)", &coalesce_us, 0, 5000, "%d us")) {
+    if (slider_int_debounced(tr_id("input.coalesce_us", "input_coalesce").c_str(),
+                             &coalesce_us, 0, 5000, "%d us", state_.slider_draft)) {
         cfg.input.mouse_coalesce_us = static_cast<uint32_t>(coalesce_us);
         changed = true;
     }
-    ImGui::TextDisabled("0 us = immediate raw packets (Ethernet); 1000-2500 us = coalesces 1000Hz-4000Hz mice for Wi-Fi.");
+    ImGui::TextDisabled("%s", tr("input.coalesce_hint"));
 
     bool gaming = app_.is_gaming_mode();
-    if (ImGui::Checkbox("Gaming / 3D Relative Raw Input Mode", &gaming)) {
+    if (ImGui::Checkbox(tr_id("input.gaming_mode", "input_gaming").c_str(), &gaming)) {
         app_.set_gaming_mode(gaming);
         cfg.input.gaming_relative_mode = gaming;
         changed = true;
     }
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Precision Touchpad Gestures (3/4-Finger)", &cfg.input.touchpad_gestures_enabled);
+    changed |= ImGui::Checkbox(tr_id("input.touchpad_gestures", "input_touchpad").c_str(),
+                               &cfg.input.touchpad_gestures_enabled);
 
-    ImGui::SeparatorText("Screen Edges & Transitions");
+    ImGui::SeparatorText(tr("input.sec_edges"));
     int delay_ms = static_cast<int>(cfg.input.edge_delay_ms);
     int push_px = cfg.input.edge_push_px;
     int dead_px = cfg.input.dead_corner_px;
 
-    if (ImGui::SliderInt("Edge Resistance Delay (ms)", &delay_ms, 0, 300)) {
+    if (slider_int_debounced(tr_id("input.edge_delay", "input_edge_delay").c_str(),
+                             &delay_ms, 0, 300, "%d ms", state_.slider_draft)) {
         cfg.input.edge_delay_ms = static_cast<uint32_t>(delay_ms);
         changed = true;
     }
-    if (ImGui::SliderInt("Edge Push Distance (px)", &push_px, 0, 40)) {
+    if (slider_int_debounced(tr_id("input.edge_push", "input_edge_push").c_str(),
+                             &push_px, 0, 40, "%d px", state_.slider_draft)) {
         cfg.input.edge_push_px = push_px;
         changed = true;
     }
-    if (ImGui::SliderInt("Dead Corner Exclusion Zone (px)", &dead_px, 0, 120)) {
+    if (slider_int_debounced(tr_id("input.dead_corner", "input_dead_corner").c_str(),
+                             &dead_px, 0, 120, "%d px", state_.slider_draft)) {
         cfg.input.dead_corner_px = dead_px;
         changed = true;
     }
 
-    changed |= ImGui::Checkbox("Magnetic Edge Snapping in Topology 2D", &cfg.input.magnetic_snap_enabled);
+    changed |= ImGui::Checkbox(tr_id("input.magnetic_snap", "input_mag_snap").c_str(), &cfg.input.magnetic_snap_enabled);
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Wrap-Around at Outer Screen Edges", &cfg.input.wrap_around);
-    changed |= ImGui::Checkbox("Sync Caps Lock / Num Lock / Scroll Lock", &cfg.input.sync_lock_keys);
+    changed |= ImGui::Checkbox(tr_id("input.wrap_around", "input_wrap_around").c_str(), &cfg.input.wrap_around);
+    changed |= ImGui::Checkbox(tr_id("input.sync_locks", "input_sync_locks").c_str(), &cfg.input.sync_lock_keys);
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Hide Inactive Remote Cursor (1x1 Clip)", &cfg.input.hide_remote_cursor);
-    changed |= ImGui::Checkbox("Show Glowing Halo on Screen Transition", &cfg.input.transition_halo);
+    changed |= ImGui::Checkbox(tr_id("input.hide_remote_cursor", "input_hide_cursor").c_str(), &cfg.input.hide_remote_cursor);
+    changed |= ImGui::Checkbox(tr_id("input.transition_halo", "input_halo").c_str(), &cfg.input.transition_halo);
 
-    ImGui::SeparatorText("Interactive Global Hotkeys (Click to Bind Key or Mouse XButton1/2)");
+    ImGui::SeparatorText(tr("input.sec_hotkeys"));
 
     int active_slot_copy = -1;
     {
@@ -99,15 +110,17 @@ void UiWindow::render_tab_input() {
         active_slot_copy = g_bind_state.active_slot;
     }
 
+    const float col_x = std::max(260.0f, ImGui::GetFontSize() * 19.5f);
     auto render_bind_row = [&](int slot, const char* label, const HotkeyBinding& hb) {
         ImGui::PushID(slot);
         ImGui::AlignTextToFramePadding();
-        ImGui::Text("%-32s", label);
-        ImGui::SameLine(260.0f);
+        ImGui::TextUnformatted(label);
+        ImGui::SameLine(col_x);
         const std::string btn_text = (active_slot_copy == slot)
-            ? "Press key / XButton (Esc cancels)..."
+            ? std::string(tr("input.press_key"))
             : format_hotkey_label(hb);
-        if (ImGui::Button(btn_text.c_str(), ImVec2(240.0f, 0.0f))) {
+        const std::string btn_label = btn_text + "###bind_btn";
+        if (ImGui::Button(btn_label.c_str(), ImVec2(240.0f, 0.0f))) {
             {
                 std::lock_guard<std::mutex> lk(g_bind_state.mtx);
                 g_bind_state.active_slot = slot;
@@ -123,18 +136,20 @@ void UiWindow::render_tab_input() {
         ImGui::PopID();
     };
 
-    render_bind_row(0, "Toggle Cursor Lock", cfg.input.hotkey_cursor_lock);
-    render_bind_row(1, "Toggle Gaming Relative Mode", cfg.input.hotkey_gaming_mode);
-    render_bind_row(2, "Push-to-Talk Microphone", cfg.input.hotkey_mic_ptt);
-    render_bind_row(3, "Lock All Connected PCs", cfg.input.hotkey_lock_all);
+    render_bind_row(0, tr("input.hk_cursor_lock"), cfg.input.hotkey_cursor_lock);
+    render_bind_row(1, tr("input.hk_gaming_mode"), cfg.input.hotkey_gaming_mode);
+    render_bind_row(2, tr("input.hk_mic_ptt"), cfg.input.hotkey_mic_ptt);
+    render_bind_row(3, tr("input.hk_lock_all"), cfg.input.hotkey_lock_all);
 
-    const size_t max_peer_slots = std::min<size_t>(cfg.input.peer_hotkeys.size(), 4);
-    for (size_t i = 0; i < max_peer_slots; ++i) {
-        char lbl[48]{};
-        std::snprintf(lbl, sizeof(lbl), "Focus Slot #%zu (1=Local)", i + 1);
-        render_bind_row(100 + static_cast<int>(i), lbl, cfg.input.peer_hotkeys[i]);
+    for (size_t i = 0; i < 9; ++i) {
+        char lbl[64]{};
+        std::snprintf(lbl, sizeof(lbl), tr("input.hk_focus_slot"), i + 1);
+        const HotkeyBinding hb = (i < cfg.input.peer_hotkeys.size())
+            ? cfg.input.peer_hotkeys[i]
+            : HotkeyBinding{0x0002 | 0x0001, static_cast<uint32_t>('1' + i)};
+        render_bind_row(100 + static_cast<int>(i), lbl, hb);
     }
-    ImGui::TextDisabled("Ctrl + Alt + Home : Always active emergency return focus to Local PC.");
+    ImGui::TextDisabled("%s", tr("input.hk_emergency"));
 
     if (changed) {
         app_.update_config(cfg);

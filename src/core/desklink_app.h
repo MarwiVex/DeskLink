@@ -51,7 +51,10 @@ public:
     InputHook& input_hook() { return input_hook_; }
 
     PeerId active_focus_peer() const;
-    void switch_focus_to_peer(const PeerId& peer_id, int32_t entry_x = 0, int32_t entry_y = 0);
+    void switch_focus_to_peer(const PeerId& peer_id,
+                              int32_t entry_x = 0,
+                              int32_t entry_y = 0,
+                              bool has_entry_coords = false);
     void return_focus_local(int32_t restore_x = 0, int32_t restore_y = 0, bool restore_pos = false);
 
     bool is_cursor_locked() const { return cursor_locked_.load(std::memory_order_acquire); }
@@ -81,6 +84,7 @@ private:
     void handle_local_mouse_button(uint8_t button, bool down, int32_t x, int32_t y);
     void handle_local_mouse_wheel(bool horizontal, int32_t delta);
     void handle_local_key(uint16_t vk, uint16_t scan, bool down, bool extended);
+    void handle_local_key_msg(const KeyEventMsg& msg);
     void handle_local_touchpad_gesture(TouchpadGestureType gesture);
 
     mutable std::mutex cfg_mutex_;
@@ -102,6 +106,7 @@ private:
 
     mutable std::mutex focus_mutex_;
     PeerId active_peer_;
+    PeerId remote_controlling_peer_;
     int32_t remote_cursor_x_ = 0;
     int32_t remote_cursor_y_ = 0;
     std::atomic<uint32_t> mouse_seq_{1};

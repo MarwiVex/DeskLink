@@ -76,6 +76,8 @@ private:
 
     bool bind_sockets();
     void close_sockets();
+    void start_discovery_and_mdns();
+    void spawn_worker(std::function<void()> fn);
     void accept_control_loop();
     void accept_bulk_loop();
     void udp_recv_loop();
@@ -109,6 +111,7 @@ private:
     DiscoveryService discovery_;
     MdnsService mdns_;
     std::atomic<bool> running_{false};
+    std::atomic<int> active_workers_{0};
     std::atomic<uint32_t> bulk_limit_mbps_{0};
 
     std::mutex sock_lifecycle_mutex_;

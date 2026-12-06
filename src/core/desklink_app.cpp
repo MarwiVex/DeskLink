@@ -28,13 +28,19 @@ bool DeskLinkApp::start(const std::string& config_path, bool headless) {
         config_ = AppConfig::create_default();
     }
     config_.network.hostname = get_local_hostname();
-    active_peer_ = config_.network.local_peer_id;
+    {
+        std::lock_guard<std::mutex> fl(focus_mutex_);
+        active_peer_ = config_.network.local_peer_id;
+        remote_controlling_peer_.clear();
+    }
     gaming_mode_.store(config_.input.gaming_relative_mode, std::memory_order_relaxed);
 
-    const std::string id_dir = fs::path(config_path_).has_parent_path()
-        ? fs::path(config_path_).parent_path().string()
+    const std::string id_dir = fs::path(utf8_to_wide(config_path_)).has_parent_path()
+        ? wide_to_utf8(fs::path(utf8_to_wide(config_path_)).parent_path().wstring())
         : get_exe_dir();
-    identity_.init(id_dir);
+    if (!identity_.init(id_dir)) {
+        log_error("Failed to initialize identity store in " + id_dir);
+    }
 
     const auto local_mons = enumerate_local_monitors();
     topology_.set_local_peer(config_.network.local_peer_id, config_.network.hostname, local_mons);
@@ -76,19 +82,23 @@ bool DeskLinkApp::start(const std::string& config_path, bool headless) {
         hook_cb.on_key = [this](uint16_t vk, uint16_t scan, bool down, bool ext) {
             handle_local_key(vk, scan, down, ext);
         };
+        hook_cb.on_key_msg = [this](const KeyEventMsg& msg) {
+            handle_local_key_msg(msg);
+        };
         hook_cb.on_touchpad_gesture = [this](TouchpadGestureType g) {
             handle_local_touchpad_gesture(g);
         };
         hook_cb.on_peer_hotkey = [this](int idx) {
-            if (idx < 0) {
+            if (idx <= 0) {
                 return_focus_local();
                 return;
             }
             const auto all_peers = peers_.peers();
-            if (idx == 0) {
-                return_focus_local();
-            } else if (idx - 1 < static_cast<int>(all_peers.size())) {
-                switch_focus_to_peer(all_peers[static_cast<size_t>(idx - 1)].id);
+            if (idx - 1 < static_cast<int>(all_peers.size())) {
+                const auto& target = all_peers[static_cast<size_t>(idx - 1)];
+                if (target.state == PeerConnectionState::Connected) {
+                    switch_focus_to_peer(target.id, 0, 0, false);
+                }
             }
         };
         hook_cb.on_toggle_cursor_lock = [this]() {
@@ -129,10 +139,21 @@ bool DeskLinkApp::start(const std::string& config_path, bool headless) {
             }
         });
 
-        edge_dnd_.start([this](const PeerId& target_peer, int32_t drop_x, int32_t drop_y, const std::vector<std::string>& paths) {
-            if (!config_.transfer.drag_drop_enabled) return;
+        edge_dnd_.start([this](const PeerId& target_peer, int32_t /*drop_x*/, int32_t /*drop_y*/, const std::vector<std::string>& paths) {
+            {
+                std::lock_guard<std::mutex> lock(cfg_mutex_);
+                if (!config_.transfer.drag_drop_enabled) return;
+            }
+            bool target_connected = false;
+            for (const auto& p : peers_.peers()) {
+                if (p.id == target_peer && p.state == PeerConnectionState::Connected) {
+                    target_connected = true;
+                    break;
+                }
+            }
+            if (!target_connected) return;
             begin_edge_drag(paths);
-            switch_focus_to_peer(target_peer, drop_x, drop_y);
+            switch_focus_to_peer(target_peer, 0, 0, false);
         });
         refresh_edge_strips();
 
@@ -185,6 +206,7 @@ void DeskLinkApp::stop() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    return_focus_local();
     save_config();
     sys_events_.stop();
     edge_dnd_.stop();
@@ -294,7 +316,10 @@ void DeskLinkApp::set_gaming_mode(bool enabled) {
     log_info(enabled ? "Gaming Relative Raw Input mode ON" : "Gaming Relative mode OFF");
 }
 
-void DeskLinkApp::switch_focus_to_peer(const PeerId& peer_id, int32_t entry_x, int32_t entry_y) {
+void DeskLinkApp::switch_focus_to_peer(const PeerId& peer_id,
+                                       int32_t entry_x,
+                                       int32_t entry_y,
+                                       bool has_entry_coords) {
     std::string local_id;
     bool sync_locks = true;
     bool hide_cur = true;
@@ -305,8 +330,10 @@ void DeskLinkApp::switch_focus_to_peer(const PeerId& peer_id, int32_t entry_x, i
         hide_cur = config_.input.hide_remote_cursor;
     }
 
+    topology_.reset_edge_accumulator();
+
     if (peer_id == local_id) {
-        return_focus_local(entry_x, entry_y, entry_x != 0 || entry_y != 0);
+        return_focus_local(entry_x, entry_y, has_entry_coords);
         return;
     }
 
@@ -315,7 +342,7 @@ void DeskLinkApp::switch_focus_to_peer(const PeerId& peer_id, int32_t entry_x, i
         std::lock_guard<std::mutex> fl(focus_mutex_);
         prev_peer = active_peer_;
         active_peer_ = peer_id;
-        if (entry_x == 0 && entry_y == 0) {
+        if (!has_entry_coords) {
             if (auto lay = topology_.get_peer_layout(peer_id); lay && !lay->monitors.empty()) {
                 entry_x = lay->monitors[0].x + lay->monitors[0].width / 2;
                 entry_y = lay->monitors[0].y + lay->monitors[0].height / 2;
@@ -374,6 +401,7 @@ void DeskLinkApp::return_focus_local(int32_t restore_x, int32_t restore_y, bool 
         active_peer_ = local_id;
     }
 
+    topology_.reset_edge_accumulator();
     input_hook_.set_remote_capture(false, 0, 0);
     if (!headless_) {
         overlay_.end_cursor_capture(restore_x, restore_y, restore_pos);
@@ -463,7 +491,7 @@ void DeskLinkApp::handle_local_mouse_move(int32_t x, int32_t y, int32_t dx, int3
         const auto cross = topology_.evaluate_crossing(
             local_id, x, y, dx, dy, ts_us, in_cfg, is_cursor_locked());
         if (cross.crossed) {
-            switch_focus_to_peer(cross.target_peer, cross.target_os_x, cross.target_os_y);
+            switch_focus_to_peer(cross.target_peer, cross.target_os_x, cross.target_os_y, true);
         }
     }
 }
@@ -510,7 +538,7 @@ void DeskLinkApp::handle_local_mouse_raw(int32_t dx, int32_t dy, uint64_t ts_us)
             return_focus_local(cross.target_os_x, cross.target_os_y, true);
             if (in_cfg.transition_halo) overlay_.show_halo(cross.target_os_x, cross.target_os_y);
         } else {
-            switch_focus_to_peer(cross.target_peer, cross.target_os_x, cross.target_os_y);
+            switch_focus_to_peer(cross.target_peer, cross.target_os_x, cross.target_os_y, true);
         }
         return;
     }
@@ -554,14 +582,28 @@ void DeskLinkApp::handle_local_mouse_wheel(bool horizontal, int32_t delta) {
 }
 
 void DeskLinkApp::handle_local_key(uint16_t vk, uint16_t scan, bool down, bool extended) {
+    KeyEventMsg msg;
+    msg.vk_code = vk;
+    msg.scan_code = scan;
+    msg.down = down;
+    msg.extended = extended;
+    msg.unicode_char = 0;
+    handle_local_key_msg(msg);
+}
+
+void DeskLinkApp::handle_local_key_msg(const KeyEventMsg& msg) {
     const PeerId cur = active_focus_peer();
-    KeyEventMsg msg{vk, scan, down, extended};
     peers_.send_control(cur, serialize(msg));
 }
 
 void DeskLinkApp::handle_local_touchpad_gesture(TouchpadGestureType gesture) {
+    std::string local_id;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        local_id = config_.network.local_peer_id;
+    }
     const PeerId cur = active_focus_peer();
-    if (cur.empty() || cur == config_.network.local_peer_id) return;
+    if (cur.empty() || cur == local_id) return;
     TouchpadGestureMsg msg{gesture};
     peers_.send_control(cur, serialize(msg));
 }
@@ -583,9 +625,15 @@ void DeskLinkApp::on_realtime_msg(const PeerId& from, MsgType type, const std::v
             audio_.on_remote_audio_frame(from, a);
             const auto stats = audio_.get_peer_stats(from);
             double rtt_ms = 0.0;
+            double loss_pct = 0.0;
             for (const auto& p : peers_.peers()) {
-                if (p.id == from) { rtt_ms = p.telemetry.rtt_ms; break; }
+                if (p.id == from) {
+                    rtt_ms = p.telemetry.rtt_ms;
+                    loss_pct = p.telemetry.packet_loss_pct;
+                    break;
+                }
             }
+            audio_.update_peer_packet_loss(from, static_cast<float>(loss_pct));
             const double frame_ms = a.sample_rate > 0
                 ? (static_cast<double>(a.frame_samples) * 1000.0 / static_cast<double>(a.sample_rate))
                 : 10.0;
@@ -614,28 +662,53 @@ void DeskLinkApp::on_control_msg(const PeerId& from, MsgType type, const std::ve
     } else if (type == MsgType::FocusEnter) {
         FocusEnterMsg m;
         if (deserialize(frame.data(), frame.size(), m)) {
+            std::string local_id;
+            bool sync_locks = true;
+            bool halo = true;
+            {
+                std::lock_guard<std::mutex> cl(cfg_mutex_);
+                local_id = config_.network.local_peer_id;
+                sync_locks = config_.input.sync_lock_keys;
+                halo = config_.input.transition_halo;
+            }
+            PeerId prev_target;
+            {
+                std::lock_guard<std::mutex> fl(focus_mutex_);
+                prev_target = active_peer_;
+                active_peer_ = local_id;
+                remote_controlling_peer_ = from;
+            }
             if (input_hook_.is_remote_capture()) {
+                topology_.reset_edge_accumulator();
                 input_hook_.set_remote_capture(false, 0, 0);
                 if (!headless_) overlay_.end_cursor_capture(0, 0, false);
-                std::lock_guard<std::mutex> fl(focus_mutex_);
-                active_peer_ = config_.network.local_peer_id;
+                if (!prev_target.empty() && prev_target != local_id) {
+                    FocusLeaveMsg leave{true};
+                    peers_.send_control(prev_target, serialize(leave));
+                }
             }
             MouseMoveAbsMsg jump;
             jump.target_x = m.entry_x;
             jump.target_y = m.entry_y;
             jump.has_pixel_coords = true;
-            topology_.to_normalized(config_.network.local_peer_id, m.entry_x, m.entry_y, jump.norm_x, jump.norm_y);
+            topology_.to_normalized(local_id, m.entry_x, m.entry_y, jump.norm_x, jump.norm_y);
             input_injector_.enqueue(jump);
-            if (config_.input.sync_lock_keys) {
+            if (sync_locks) {
                 input_injector_.enqueue(m.locks);
             }
-            if (!headless_ && config_.input.transition_halo) {
+            if (!headless_ && halo) {
                 overlay_.show_halo(m.entry_x, m.entry_y);
             }
         }
     } else if (type == MsgType::FocusLeave) {
         FocusLeaveMsg m;
         if (deserialize(frame.data(), frame.size(), m)) {
+            {
+                std::lock_guard<std::mutex> fl(focus_mutex_);
+                if (remote_controlling_peer_ == from) {
+                    remote_controlling_peer_.clear();
+                }
+            }
             input_injector_.release_all_keys();
             if (m.hide_cursor && !headless_) {
                 overlay_.park_cursor_offscreen();
@@ -652,8 +725,30 @@ void DeskLinkApp::on_control_msg(const PeerId& from, MsgType type, const std::ve
     } else if (type == MsgType::TopologyUpdate) {
         TopologyUpdateMsg m;
         if (deserialize(frame.data(), frame.size(), m)) {
+            std::string local_id;
+            {
+                std::lock_guard<std::mutex> cl(cfg_mutex_);
+                local_id = config_.network.local_peer_id;
+            }
             if (!m.layouts.empty()) {
-                topology_.load_layouts(m.layouts);
+                const auto known_peers = peers_.peers();
+                std::vector<PeerLayout> filtered;
+                for (const auto& lay : m.layouts) {
+                    if (lay.peer_id == local_id) continue;
+                    bool known = false;
+                    for (const auto& p : known_peers) {
+                        if (p.id == lay.peer_id && p.state == PeerConnectionState::Connected) {
+                            known = true;
+                            break;
+                        }
+                    }
+                    if (known) filtered.push_back(lay);
+                }
+                if (!filtered.empty()) {
+                    topology_.load_layouts(filtered);
+                } else {
+                    topology_.upsert_peer(from, "", m.monitors);
+                }
                 refresh_edge_strips();
                 save_config();
             } else {
@@ -691,7 +786,17 @@ void DeskLinkApp::on_peer_state(const PeerId& peer_id, const PeerRuntimeInfo& in
             config_.audio.peer_routes[peer_id] = rc;
         }
     } else if (info.state == PeerConnectionState::Disconnected) {
-        input_injector_.release_all_keys();
+        bool was_remote_ctrl = false;
+        {
+            std::lock_guard<std::mutex> fl(focus_mutex_);
+            if (remote_controlling_peer_ == peer_id) {
+                remote_controlling_peer_.clear();
+                was_remote_ctrl = true;
+            }
+        }
+        if (was_remote_ctrl) {
+            input_injector_.release_all_keys();
+        }
         if (active_focus_peer() == peer_id) {
             return_focus_local();
         }

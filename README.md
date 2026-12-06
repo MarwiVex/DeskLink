@@ -29,8 +29,8 @@
 ### 4. TOFU Security, Dual-Stack Networking, WIC PNG Clipboard & Edge Drag & Drop
 - **Dual-Stack IPv4/IPv6 + Native RFC 6762/6763 mDNS**: `AF_INET6` sockets (`IPV6_V6ONLY=0`) + `_desklink._udp.local` multicast discovery alongside UDP broadcast and manual IP/IPv6/Tailscale/ZeroTier connections.
 - **TOFU ECDSA P-256 + DPAPI + AES-256-GCM**: Persistent ECDSA P-256 identity encrypted at rest via Windows **DPAPI** (`CryptProtectData`), PIN verification on first pair (`HMAC-SHA256`), automatic ECDSA signature auth thereafter, and `KeyMismatch` protection with peer revocation in the UI.
-- **WIC Lossless PNG Clipboard & OLE Edge Drag & Drop**: Compresses `CF_DIB`/`CF_DIBV5` screenshots losslessly via Windows Imaging Component (`PNG` preserving 32-bit BGRA alpha), plus 2 px active screen-edge OLE `IDropTarget` strips and virtual `IDataObject` (`CF_HDROP`, `CFSTR_FILEDESCRIPTORW`, `IStream`) drag-out transfers.
-- **Modern Segoe UI Dark Interface**: DirectX 11 + Dear ImGui rendered with `Segoe UI` (`16.5 px`, Latin Extended glyphs) and System Tray zero-idle rendering.
+- **WIC Lossless PNG Clipboard & OLE Edge Drag & Drop**: Compresses `CF_DIB`/`CF_DIBV5` screenshots losslessly via Windows Imaging Component (`PNG` preserving 32-bit BGRA alpha), plus 2 px click-through (`WS_EX_TRANSPARENT`) active screen-edge OLE `IDropTarget` strips, streaming full-file SHA-256 verification, transfer cancellation, and Windows reserved-name sanitization.
+- **Bilingual Dark UI (ES/EN), Per-Monitor DPI & Portable `/MT` Binary**: DirectX 11 + Dear ImGui rendered with `Segoe UI` (`16.5 px`, Latin Extended glyphs), dynamic `WM_DPICHANGED` scaling, DXGI device-reset recovery, static CRT (`/MT`) with Windows version resources & `PerMonitorV2` manifest, and automated CI builds with `SHA256SUMS.txt`.
 
 ---
 

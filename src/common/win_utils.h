@@ -26,8 +26,12 @@ std::string get_exe_dir();
 // Primary physical NIC MAC address & local IPv4/IPv6 addresses
 bool get_primary_mac_address(std::array<uint8_t, 6>& out_mac);
 std::vector<std::string> get_local_ipv4_addresses();
-std::vector<std::string> get_local_ipv6_addresses();
+std::vector<std::string> get_local_ipv6_addresses(bool include_link_local = false);
 std::vector<std::string> get_broadcast_addresses();
+
+// Native Windows file/folder pickers (UTF-8 paths)
+std::string open_file_dialog(void* owner_hwnd);
+std::string browse_folder_dialog(void* owner_hwnd, const std::string& initial_dir = "");
 std::string format_mac(const std::array<uint8_t, 6>& mac);
 bool parse_mac(const std::string& str, std::array<uint8_t, 6>& out_mac);
 

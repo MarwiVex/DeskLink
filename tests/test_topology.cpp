@@ -1,5 +1,6 @@
 #include "topology/topology_engine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -67,6 +68,72 @@ int main() {
         }
     }
     CHECK(found_local_top);
+
+    // 7. Mixed-DPI on same peer: 4K@200% (primary) + 1080p@100% (left at -1920,0) must NOT overlap
+    {
+        TopologyEngine mixed_topo;
+        mixed_topo.set_local_peer("mixed_1", "PC-MIXED-1", {
+            {1, "M_1080", -1920, 0, 1920, 1080, 96, false},
+            {2, "M_4K", 0, 0, 3840, 2160, 192, true}
+        });
+        const auto rects = mixed_topo.all_canvas_monitors();
+        CHECK(rects.size() == 2);
+        const auto& r_1080 = rects[0];
+        const auto& r_4k = rects[1];
+        CHECK(std::abs(r_1080.cw - 1920.0f) < 0.5f);
+        CHECK(std::abs(r_4k.cw - 1920.0f) < 0.5f);
+        const float overlap_x = std::min(r_1080.cx + r_1080.cw, r_4k.cx + r_4k.cw) - std::max(r_1080.cx, r_4k.cx);
+        CHECK(overlap_x <= 0.5f);
+        CHECK(std::abs((r_1080.cx + r_1080.cw) - r_4k.cx) < 1.0f);
+    }
+
+    // 8. Mixed-DPI with 1080p@100% primary on right + 4K@200% secondary on left + neighbor active_shared_edges
+    {
+        TopologyEngine mixed_topo;
+        mixed_topo.set_local_peer("mixed_2", "PC-MIXED-2", {
+            {1, "M_4K", 0, 0, 3840, 2160, 192, false},
+            {2, "M_1080", 3840, 0, 1920, 1080, 96, true}
+        });
+        mixed_topo.upsert_peer("neighbor", "PC-N", {
+            {1, "N1", 0, 0, 1920, 1080, 96, true}
+        });
+        mixed_topo.set_peer_position("neighbor", 3840.0f, 0.0f);
+
+        const auto rects = mixed_topo.all_canvas_monitors();
+        CHECK(rects.size() == 3);
+        const auto& r_4k = rects[0];
+        const auto& r_1080 = rects[1];
+        CHECK(std::abs(r_4k.cx - 0.0f) < 0.5f);
+        CHECK(std::abs(r_4k.cw - 1920.0f) < 0.5f);
+        CHECK(std::abs(r_1080.cx - 1920.0f) < 0.5f);
+        CHECK(std::abs(r_1080.cw - 1920.0f) < 0.5f);
+
+        const auto shared = mixed_topo.active_shared_edges();
+        bool found_right_edge = false;
+        for (const auto& e : shared) {
+            if (e.from_peer == "mixed_2" && e.to_peer == "neighbor" && e.dir == EdgeDirection::Right) {
+                found_right_edge = true;
+                CHECK(e.os_x1 == 3840 + 1920 - 2);
+                CHECK(e.os_x2 == 3840 + 1920);
+                CHECK(e.os_y2 > e.os_y1);
+            }
+        }
+        CHECK(found_right_edge);
+
+        // 9. Perpendicular jitter <= 2px during edge_delay_ms does not reset accumulator
+        InputSettings jset;
+        jset.edge_delay_ms = 50;
+        jset.edge_push_px = 5;
+        jset.dead_corner_px = 0;
+        jset.wrap_around = false;
+
+        auto j1 = mixed_topo.evaluate_crossing("mixed_2", 3840 + 1919, 500, 5, 0, 100000, jset, false);
+        CHECK(!j1.crossed);
+        auto j2 = mixed_topo.evaluate_crossing("mixed_2", 3840 + 1919, 500, -1, 2, 130000, jset, false);
+        CHECK(!j2.crossed);
+        auto j3 = mixed_topo.evaluate_crossing("mixed_2", 3840 + 1919, 500, 1, 1, 160000, jset, false);
+        CHECK(j3.crossed && j3.target_peer == "neighbor");
+    }
 
     std::cout << "test_topology PASSED\n";
     return 0;

@@ -307,29 +307,196 @@ float TopologyEngine::peer_sensitivity(const PeerId& id) const {
 
 std::vector<CanvasMonitorRect> TopologyEngine::build_canvas_rects_unlocked(const PeerLayout& pl) const {
     std::vector<CanvasMonitorRect> out;
-    if (pl.monitors.empty()) return out;
+    const size_t n = pl.monitors.size();
+    if (n == 0) return out;
 
-    const DesktopBounds bounds = compute_desktop_bounds(pl.monitors);
-    float base_dpi = 96.0f;
-    for (const auto& m : pl.monitors) {
-        if (m.primary) {
-            base_dpi = static_cast<float>(m.dpi > 0 ? m.dpi : 96);
+    out.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& m = pl.monitors[i];
+        out[i].peer_id = pl.peer_id;
+        out[i].os_rect = m;
+        const float ms = dpi_scale_factor(m.dpi);
+        out[i].cw = static_cast<float>(m.width) * ms;
+        out[i].ch = static_cast<float>(m.height) * ms;
+    }
+
+    if (n == 1) {
+        out[0].cx = pl.canvas_x;
+        out[0].cy = pl.canvas_y;
+        return out;
+    }
+
+    size_t anchor = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (pl.monitors[i].primary) {
+            anchor = i;
             break;
         }
     }
-    const float group_scale = dpi_scale_factor(static_cast<uint32_t>(base_dpi));
 
-    for (const auto& m : pl.monitors) {
-        CanvasMonitorRect cm;
-        cm.peer_id = pl.peer_id;
-        cm.os_rect = m;
-        const float ms = dpi_scale_factor(m.dpi);
-        cm.cx = pl.canvas_x + static_cast<float>(m.x - bounds.min_x) * group_scale;
-        cm.cy = pl.canvas_y + static_cast<float>(m.y - bounds.min_y) * group_scale;
-        cm.cw = static_cast<float>(m.width) * ms;
-        cm.ch = static_cast<float>(m.height) * ms;
-        out.push_back(cm);
+    std::vector<bool> placed(n, false);
+    out[anchor].cx = 0.0f;
+    out[anchor].cy = 0.0f;
+    placed[anchor] = true;
+
+    auto os_overlap_1d = [](int32_t a1, int32_t a2, int32_t b1, int32_t b2) -> bool {
+        return std::min(a2, b2) > std::max(a1, b1);
+    };
+
+    for (size_t step = 1; step < n; ++step) {
+        bool found_adj = false;
+        size_t best_i = 0;
+        size_t best_j = 0;
+        int best_mode = 0; // 1=right, 2=left, 3=bottom, 4=top
+        int32_t best_gap = std::numeric_limits<int32_t>::max();
+
+        for (size_t i = 0; i < n; ++i) {
+            if (!placed[i]) continue;
+            const auto& mi = pl.monitors[i];
+            for (size_t j = 0; j < n; ++j) {
+                if (placed[j]) continue;
+                const auto& mj = pl.monitors[j];
+
+                const bool y_ov = os_overlap_1d(mi.y, mi.y + mi.height, mj.y, mj.y + mj.height);
+                const bool x_ov = os_overlap_1d(mi.x, mi.x + mi.width, mj.x, mj.x + mj.width);
+
+                if (y_ov) {
+                    const int32_t r_gap = std::abs(mj.x - (mi.x + mi.width));
+                    if (r_gap <= 4 && r_gap < best_gap) {
+                        best_gap = r_gap; best_i = i; best_j = j; best_mode = 1; found_adj = true;
+                    }
+                    const int32_t l_gap = std::abs((mj.x + mj.width) - mi.x);
+                    if (l_gap <= 4 && l_gap < best_gap) {
+                        best_gap = l_gap; best_i = i; best_j = j; best_mode = 2; found_adj = true;
+                    }
+                }
+                if (x_ov) {
+                    const int32_t b_gap = std::abs(mj.y - (mi.y + mi.height));
+                    if (b_gap <= 4 && b_gap < best_gap) {
+                        best_gap = b_gap; best_i = i; best_j = j; best_mode = 3; found_adj = true;
+                    }
+                    const int32_t t_gap = std::abs((mj.y + mj.height) - mi.y);
+                    if (t_gap <= 4 && t_gap < best_gap) {
+                        best_gap = t_gap; best_i = i; best_j = j; best_mode = 4; found_adj = true;
+                    }
+                }
+            }
+        }
+
+        if (found_adj) {
+            const auto& mi = pl.monitors[best_i];
+            const auto& mj = pl.monitors[best_j];
+            const float si = dpi_scale_factor(mi.dpi);
+
+            auto align_y = [&]() -> float {
+                if (mj.y == mi.y) return out[best_i].cy;
+                if (mj.y + mj.height == mi.y + mi.height) return out[best_i].cy + out[best_i].ch - out[best_j].ch;
+                return out[best_i].cy + static_cast<float>(mj.y - mi.y) * si;
+            };
+            auto align_x = [&]() -> float {
+                if (mj.x == mi.x) return out[best_i].cx;
+                if (mj.x + mj.width == mi.x + mi.width) return out[best_i].cx + out[best_i].cw - out[best_j].cw;
+                return out[best_i].cx + static_cast<float>(mj.x - mi.x) * si;
+            };
+
+            if (best_mode == 1) {
+                out[best_j].cx = out[best_i].cx + out[best_i].cw + static_cast<float>(mj.x - (mi.x + mi.width)) * si;
+                out[best_j].cy = align_y();
+            } else if (best_mode == 2) {
+                out[best_j].cx = out[best_i].cx - out[best_j].cw - static_cast<float>(mi.x - (mj.x + mj.width)) * si;
+                out[best_j].cy = align_y();
+            } else if (best_mode == 3) {
+                out[best_j].cx = align_x();
+                out[best_j].cy = out[best_i].cy + out[best_i].ch + static_cast<float>(mj.y - (mi.y + mi.height)) * si;
+            } else {
+                out[best_j].cx = align_x();
+                out[best_j].cy = out[best_i].cy - out[best_j].ch - static_cast<float>(mi.y - (mj.y + mj.height)) * si;
+            }
+            placed[best_j] = true;
+            continue;
+        }
+
+        // Fallback for non-touching monitors: anchor to nearest placed monitor without overlap
+        double best_dist2 = std::numeric_limits<double>::max();
+        for (size_t i = 0; i < n; ++i) {
+            if (!placed[i]) continue;
+            const auto& mi = pl.monitors[i];
+            const double icx = static_cast<double>(mi.x) + 0.5 * static_cast<double>(mi.width);
+            const double icy = static_cast<double>(mi.y) + 0.5 * static_cast<double>(mi.height);
+            for (size_t j = 0; j < n; ++j) {
+                if (placed[j]) continue;
+                const auto& mj = pl.monitors[j];
+                const double jcx = static_cast<double>(mj.x) + 0.5 * static_cast<double>(mj.width);
+                const double jcy = static_cast<double>(mj.y) + 0.5 * static_cast<double>(mj.height);
+                const double d2 = (icx - jcx) * (icx - jcx) + (icy - jcy) * (icy - jcy);
+                if (d2 < best_dist2) {
+                    best_dist2 = d2;
+                    best_i = i;
+                    best_j = j;
+                }
+            }
+        }
+
+        const auto& mi = pl.monitors[best_i];
+        const auto& mj = pl.monitors[best_j];
+        const float si = dpi_scale_factor(mi.dpi);
+
+        if (mj.x >= mi.x + mi.width) {
+            out[best_j].cx = out[best_i].cx + out[best_i].cw + static_cast<float>(mj.x - (mi.x + mi.width)) * si;
+        } else if (mj.x + mj.width <= mi.x) {
+            out[best_j].cx = out[best_i].cx - out[best_j].cw - static_cast<float>(mi.x - (mj.x + mj.width)) * si;
+        } else {
+            out[best_j].cx = out[best_i].cx + static_cast<float>(mj.x - mi.x) * si;
+        }
+
+        if (mj.y >= mi.y + mi.height) {
+            out[best_j].cy = out[best_i].cy + out[best_i].ch + static_cast<float>(mj.y - (mi.y + mi.height)) * si;
+        } else if (mj.y + mj.height <= mi.y) {
+            out[best_j].cy = out[best_i].cy - out[best_j].ch - static_cast<float>(mi.y - (mj.y + mj.height)) * si;
+        } else {
+            out[best_j].cy = out[best_i].cy + static_cast<float>(mj.y - mi.y) * si;
+        }
+        placed[best_j] = true;
     }
+
+    // Safety pass: guarantee monitors that are disjoint in OS space never overlap on canvas
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i + 1; j < n; ++j) {
+            const auto& mi = pl.monitors[i];
+            const auto& mj = pl.monitors[j];
+            const bool os_overlap = os_overlap_1d(mi.x, mi.x + mi.width, mj.x, mj.x + mj.width) &&
+                                    os_overlap_1d(mi.y, mi.y + mi.height, mj.y, mj.y + mj.height);
+            if (os_overlap) continue;
+
+            const float ox = std::min(out[i].cx + out[i].cw, out[j].cx + out[j].cw) - std::max(out[i].cx, out[j].cx);
+            const float oy = std::min(out[i].cy + out[i].ch, out[j].cy + out[j].ch) - std::max(out[i].cy, out[j].cy);
+            if (ox > 0.5f && oy > 0.5f) {
+                if (mj.x >= mi.x + mi.width) {
+                    out[j].cx = out[i].cx + out[i].cw;
+                } else if (mi.x >= mj.x + mj.width) {
+                    out[j].cx = out[i].cx - out[j].cw;
+                } else if (mj.y >= mi.y + mi.height) {
+                    out[j].cy = out[i].cy + out[i].ch;
+                } else if (mi.y >= mj.y + mj.height) {
+                    out[j].cy = out[i].cy - out[j].ch;
+                }
+            }
+        }
+    }
+
+    float min_cx = out[0].cx;
+    float min_cy = out[0].cy;
+    for (size_t i = 1; i < n; ++i) {
+        min_cx = std::min(min_cx, out[i].cx);
+        min_cy = std::min(min_cy, out[i].cy);
+    }
+    const float shift_x = pl.canvas_x - min_cx;
+    const float shift_y = pl.canvas_y - min_cy;
+    for (auto& cm : out) {
+        cm.cx += shift_x;
+        cm.cy += shift_y;
+    }
+
     return out;
 }
 
@@ -536,14 +703,17 @@ EdgeTransitionResult TopologyEngine::evaluate_crossing(
     const int32_t nx = os_x + dx;
     const int32_t ny = os_y + dy;
 
+    // Moving onto a different monitor of the same peer always stays local and resets accumulator
     for (const auto& m : active_layout->monitors) {
-        if (nx >= m.x && nx < m.x + m.width && ny >= m.y && ny < m.y + m.height) {
+        if (&m != cur_mon &&
+            nx >= m.x && nx < m.x + m.width && ny >= m.y && ny < m.y + m.height) {
             pending_dir_ = EdgeDir::None;
             pending_push_px_ = 0;
             return empty;
         }
     }
 
+    constexpr int32_t kJitterTolPx = 2;
     EdgeDir dir = EdgeDir::None;
     int32_t push_amount = 0;
     if (nx < cur_mon->x && dx < 0) {
@@ -558,6 +728,29 @@ EdgeTransitionResult TopologyEngine::evaluate_crossing(
     } else if (ny >= cur_mon->y + cur_mon->height && dy > 0) {
         dir = EdgeDir::Bottom;
         push_amount = ny - (cur_mon->y + cur_mon->height - 1);
+    } else if (pending_dir_ != EdgeDir::None) {
+        // Tolerate minor perpendicular movement or <= 2 px wobble while resting on the blocked edge
+        bool still_at_edge = false;
+        if (pending_dir_ == EdgeDir::Left &&
+            (nx - cur_mon->x) <= kJitterTolPx && dx <= kJitterTolPx) {
+            still_at_edge = true;
+            if (dx < 0) push_amount = -dx;
+        } else if (pending_dir_ == EdgeDir::Right &&
+                   ((cur_mon->x + cur_mon->width - 1) - nx) <= kJitterTolPx && dx >= -kJitterTolPx) {
+            still_at_edge = true;
+            if (dx > 0) push_amount = dx;
+        } else if (pending_dir_ == EdgeDir::Top &&
+                   (ny - cur_mon->y) <= kJitterTolPx && dy <= kJitterTolPx) {
+            still_at_edge = true;
+            if (dy < 0) push_amount = -dy;
+        } else if (pending_dir_ == EdgeDir::Bottom &&
+                   ((cur_mon->y + cur_mon->height - 1) - ny) <= kJitterTolPx && dy >= -kJitterTolPx) {
+            still_at_edge = true;
+            if (dy > 0) push_amount = dy;
+        }
+        if (still_at_edge) {
+            dir = pending_dir_;
+        }
     }
 
     if (dir == EdgeDir::None) {
@@ -571,14 +764,9 @@ EdgeTransitionResult TopologyEngine::evaluate_crossing(
     }
 
     const auto canvas_rects = build_canvas_rects_unlocked(*active_layout);
-    const CanvasMonitorRect* active_cm = nullptr;
-    for (const auto& cr : canvas_rects) {
-        if (cr.os_rect.id == cur_mon->id) {
-            active_cm = &cr;
-            break;
-        }
-    }
-    if (!active_cm) return empty;
+    const size_t cur_mon_idx = static_cast<size_t>(cur_mon - active_layout->monitors.data());
+    if (cur_mon_idx >= canvas_rects.size()) return empty;
+    const CanvasMonitorRect* active_cm = &canvas_rects[cur_mon_idx];
 
     const float u = std::clamp(static_cast<float>(os_x - cur_mon->x) / std::max(1, cur_mon->width - 1), 0.0f, 1.0f);
     const float v = std::clamp(static_cast<float>(os_y - cur_mon->y) / std::max(1, cur_mon->height - 1), 0.0f, 1.0f);

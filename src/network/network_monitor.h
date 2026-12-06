@@ -34,8 +34,9 @@ private:
 
     SystemEventCallbacks callbacks_;
     std::atomic<bool> running_{false};
-    unsigned long thread_id_ = 0;
+    std::atomic<unsigned long> thread_id_{0};
     void* hwnd_ = nullptr;
+    void* ready_event_ = nullptr;
     void* ip_notify_handle_ = nullptr;
     std::thread worker_;
     static SystemEventMonitor* instance_;

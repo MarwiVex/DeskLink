@@ -23,30 +23,43 @@ void AudioCodec::cleanup() {
     }
 }
 
-bool AudioCodec::init(AudioCodecType type, uint32_t sample_rate, uint8_t channels, uint32_t opus_bitrate_kbps) {
+bool AudioCodec::init(AudioCodecType type,
+                      uint32_t sample_rate,
+                      uint8_t channels,
+                      uint32_t opus_bitrate_kbps,
+                      uint32_t frame_us) {
     cleanup();
+    if (channels == 0) return false;
     type_ = type;
     sample_rate_ = (type == AudioCodecType::Opus) ? 48000 : sample_rate; // Opus native rate is 48 kHz
     channels_ = channels;
     bitrate_kbps_ = opus_bitrate_kbps;
+    frame_us_ = (frame_us == 0) ? 10000 : frame_us;
+    opus_application_ = 0;
 
     if (type_ == AudioCodecType::PCM16 || type_ == AudioCodecType::PCM24) {
         return true;
     }
 
+    // OPUS_APPLICATION_RESTRICTED_LOWDELAY is CELT-only and never emits LBRR In-Band FEC.
+    // Use OPUS_APPLICATION_AUDIO for >= 10 ms frames so SILK/Hybrid LBRR FEC is generated;
+    // keep RESTRICTED_LOWDELAY for <= 5 ms ultra-low-latency frames.
+    const int app = (frame_us_ <= 5000) ? OPUS_APPLICATION_RESTRICTED_LOWDELAY : OPUS_APPLICATION_AUDIO;
+    opus_application_ = app;
+
     int err = OPUS_OK;
-    enc_ = opus_encoder_create(static_cast<opus_int32>(sample_rate_), channels,
-                               OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
+    enc_ = opus_encoder_create(static_cast<opus_int32>(sample_rate_), channels, app, &err);
     if (err != OPUS_OK || !enc_) {
         cleanup();
         return false;
     }
 
-    opus_encoder_ctl(enc_, OPUS_SET_BITRATE(static_cast<opus_int32>(opus_bitrate_kbps * 1000)));
+    const uint32_t eff_kbps = (opus_bitrate_kbps > 0) ? opus_bitrate_kbps : 128;
+    opus_encoder_ctl(enc_, OPUS_SET_BITRATE(static_cast<opus_int32>(eff_kbps * 1000)));
     opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(8));
-    opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+    opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(app == OPUS_APPLICATION_AUDIO ? OPUS_AUTO : OPUS_SIGNAL_MUSIC));
     opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(1));
-    opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(5));
+    opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(packet_loss_perc_));
 
     dec_ = opus_decoder_create(static_cast<opus_int32>(sample_rate_), channels, &err);
     if (err != OPUS_OK || !dec_) {
@@ -59,7 +72,17 @@ bool AudioCodec::init(AudioCodecType type, uint32_t sample_rate, uint8_t channel
 void AudioCodec::set_opus_bitrate(uint32_t kbps) {
     bitrate_kbps_ = kbps;
     if (enc_) {
-        opus_encoder_ctl(enc_, OPUS_SET_BITRATE(static_cast<opus_int32>(kbps * 1000)));
+        const uint32_t eff_kbps = (kbps > 0) ? kbps : 128;
+        opus_encoder_ctl(enc_, OPUS_SET_BITRATE(static_cast<opus_int32>(eff_kbps * 1000)));
+    }
+}
+
+void AudioCodec::set_packet_loss_perc(int pct) {
+    const int clamped = std::clamp(pct, 0, 100);
+    if (clamped == packet_loss_perc_) return;
+    packet_loss_perc_ = clamped;
+    if (enc_) {
+        opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(packet_loss_perc_));
     }
 }
 
@@ -103,19 +126,35 @@ bool AudioCodec::encode(const float* pcm_interleaved, uint16_t frame_samples_per
 }
 
 bool AudioCodec::decode(const uint8_t* bytes, size_t len, uint16_t frame_samples_per_ch, std::vector<float>& out_pcm) {
-    if (!bytes || len == 0 || frame_samples_per_ch == 0) return false;
+    if (!bytes || len == 0 || frame_samples_per_ch == 0 || channels_ == 0) {
+        out_pcm.clear();
+        return false;
+    }
 
     if (type_ == AudioCodecType::PCM16) {
+        const size_t frame_bytes = static_cast<size_t>(channels_) * sizeof(int16_t);
+        const size_t expected_bytes = static_cast<size_t>(frame_samples_per_ch) * frame_bytes;
+        if ((len % frame_bytes) != 0 || len != expected_bytes) {
+            out_pcm.clear();
+            return false;
+        }
         const size_t total_samples = len / sizeof(int16_t);
         out_pcm.resize(total_samples);
-        const auto* src = reinterpret_cast<const int16_t*>(bytes);
         for (size_t i = 0; i < total_samples; ++i) {
-            out_pcm[i] = static_cast<float>(src[i]) / 32768.0f;
+            int16_t s = 0;
+            std::memcpy(&s, bytes + i * sizeof(int16_t), sizeof(int16_t));
+            out_pcm[i] = static_cast<float>(s) / 32768.0f;
         }
         return true;
     }
 
     if (type_ == AudioCodecType::PCM24) {
+        const size_t frame_bytes = static_cast<size_t>(channels_) * 3;
+        const size_t expected_bytes = static_cast<size_t>(frame_samples_per_ch) * frame_bytes;
+        if ((len % frame_bytes) != 0 || len != expected_bytes) {
+            out_pcm.clear();
+            return false;
+        }
         const size_t total_samples = len / 3;
         out_pcm.resize(total_samples);
         for (size_t i = 0; i < total_samples; ++i) {

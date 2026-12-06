@@ -27,8 +27,13 @@ public:
     AudioCodec(const AudioCodec&) = delete;
     AudioCodec& operator=(const AudioCodec&) = delete;
 
-    bool init(AudioCodecType type, uint32_t sample_rate, uint8_t channels, uint32_t opus_bitrate_kbps);
+    bool init(AudioCodecType type,
+              uint32_t sample_rate,
+              uint8_t channels,
+              uint32_t opus_bitrate_kbps,
+              uint32_t frame_us = 10000);
     void set_opus_bitrate(uint32_t kbps);
+    void set_packet_loss_perc(int pct);
 
     bool encode(const float* pcm_interleaved, uint16_t frame_samples_per_ch, std::vector<uint8_t>& out_bytes);
     bool decode(const uint8_t* bytes, size_t len, uint16_t frame_samples_per_ch, std::vector<float>& out_pcm);
@@ -40,6 +45,9 @@ public:
     AudioCodecType type() const { return type_; }
     uint32_t sample_rate() const { return sample_rate_; }
     uint8_t channels() const { return channels_; }
+    uint32_t frame_us() const { return frame_us_; }
+    int packet_loss_perc() const { return packet_loss_perc_; }
+    int opus_application() const { return opus_application_; }
 
 private:
     void cleanup();
@@ -48,6 +56,9 @@ private:
     uint32_t sample_rate_ = kAudioSampleRate;
     uint8_t channels_ = kAudioChannels;
     uint32_t bitrate_kbps_ = 256;
+    uint32_t frame_us_ = 10000;
+    int packet_loss_perc_ = 5;
+    int opus_application_ = 0;
 
     OpusEncoder* enc_ = nullptr;
     OpusDecoder* dec_ = nullptr;

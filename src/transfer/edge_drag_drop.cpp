@@ -67,6 +67,10 @@ public:
             HGLOBAL hg = GlobalAlloc(GHND, sz);
             if (!hg) return E_OUTOFMEMORY;
             auto* df = static_cast<DROPFILES*>(GlobalLock(hg));
+            if (!df) {
+                GlobalFree(hg);
+                return E_OUTOFMEMORY;
+            }
             df->pFiles = sizeof(DROPFILES);
             df->fWide = TRUE;
             std::memcpy(reinterpret_cast<uint8_t*>(df) + sizeof(DROPFILES), multi.data(), multi.size() * sizeof(wchar_t));
@@ -82,16 +86,21 @@ public:
             HGLOBAL hg = GlobalAlloc(GHND, sz);
             if (!hg) return E_OUTOFMEMORY;
             auto* fgd = static_cast<FILEGROUPDESCRIPTORW*>(GlobalLock(hg));
+            if (!fgd) {
+                GlobalFree(hg);
+                return E_OUTOFMEMORY;
+            }
             fgd->cItems = static_cast<UINT>(cnt);
             for (size_t i = 0; i < cnt; ++i) {
+                const fs::path wp(utf8_to_wide(paths_[i]));
                 std::error_code ec;
-                const uint64_t fsz = fs::file_size(paths_[i], ec);
+                const uint64_t fsz = fs::file_size(wp, ec);
                 fgd->fgd[i].dwFlags = FD_FILESIZE | FD_ATTRIBUTES;
                 fgd->fgd[i].dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
                 fgd->fgd[i].nFileSizeLow = static_cast<DWORD>(fsz & 0xFFFFFFFFULL);
                 fgd->fgd[i].nFileSizeHigh = static_cast<DWORD>(fsz >> 32);
-                const std::wstring name = utf8_to_wide(fs::path(paths_[i]).filename().string());
-                wcsncpy_s(fgd->fgd[i].cFileName, name.c_str(), MAX_PATH - 1);
+                const std::wstring name = wp.filename().wstring();
+                wcsncpy_s(fgd->fgd[i].cFileName, MAX_PATH, name.c_str(), _TRUNCATE);
             }
             GlobalUnlock(hg);
             med->tymed = TYMED_HGLOBAL;
@@ -188,8 +197,10 @@ private:
 
 class EdgeStripDropTarget final : public IDropTarget {
 public:
-    EdgeStripDropTarget(SharedEdgeSegment seg, EdgeDropTriggeredCallback cb)
-        : seg_(std::move(seg)), cb_(std::move(cb)) {}
+    EdgeStripDropTarget(SharedEdgeSegment seg,
+                        EdgeDropTriggeredCallback cb,
+                        std::atomic<bool>* ole_drag_flag)
+        : seg_(std::move(seg)), cb_(std::move(cb)), ole_drag_flag_(ole_drag_flag) {}
 
     ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -208,24 +219,37 @@ public:
         return E_NOINTERFACE;
     }
 
-    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data_obj, DWORD, POINTL pt, DWORD* effect) override {
-        if (effect) *effect = DROPEFFECT_COPY;
-        std::vector<std::string> paths = extract_hdrop(data_obj);
-        if (!paths.empty() && cb_) {
-            cb_(seg_.to_peer, pt.x, pt.y, paths);
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data_obj, DWORD, POINTL, DWORD* effect) override {
+        FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        has_hdrop_ = (data_obj && SUCCEEDED(data_obj->QueryGetData(&fmt)));
+        if (ole_drag_flag_) {
+            ole_drag_flag_->store(has_hdrop_, std::memory_order_release);
         }
+        if (effect) *effect = has_hdrop_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* effect) override {
-        if (effect) *effect = DROPEFFECT_COPY;
+        if (effect) *effect = has_hdrop_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE DragLeave() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        has_hdrop_ = false;
+        if (ole_drag_flag_) {
+            ole_drag_flag_->store(false, std::memory_order_release);
+        }
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* data_obj, DWORD, POINTL pt, DWORD* effect) override {
-        if (effect) *effect = DROPEFFECT_COPY;
+        has_hdrop_ = false;
+        if (ole_drag_flag_) {
+            ole_drag_flag_->store(false, std::memory_order_release);
+        }
         std::vector<std::string> paths = extract_hdrop(data_obj);
         if (!paths.empty() && cb_) {
+            if (effect) *effect = DROPEFFECT_COPY;
             cb_(seg_.to_peer, pt.x, pt.y, paths);
+        } else {
+            if (effect) *effect = DROPEFFECT_NONE;
         }
         return S_OK;
     }
@@ -259,6 +283,8 @@ private:
     volatile LONG ref_ = 1;
     SharedEdgeSegment seg_;
     EdgeDropTriggeredCallback cb_;
+    std::atomic<bool>* ole_drag_flag_ = nullptr;
+    bool has_hdrop_ = false;
 };
 } // namespace
 
@@ -269,13 +295,27 @@ EdgeDragDropManager::~EdgeDragDropManager() {
 bool EdgeDragDropManager::start(EdgeDropTriggeredCallback on_edge_drop) {
     stop();
     on_edge_drop_ = std::move(on_edge_drop);
-    running_ = true;
+    ole_drag_active_.store(false, std::memory_order_relaxed);
+    drag_from_outside_.store(false, std::memory_order_relaxed);
+    strips_clickable_ = false;
+    prev_lbutton_down_ = false;
+
+    HANDLE ready_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ready_ev) {
+        return false;
+    }
+    ready_event_ = ready_ev;
+    running_.store(true, std::memory_order_release);
     worker_ = std::thread(&EdgeDragDropManager::thread_proc, this);
-    return true;
+
+    WaitForSingleObject(ready_ev, INFINITE);
+    CloseHandle(ready_ev);
+    ready_event_ = nullptr;
+    return thread_id_ != 0;
 }
 
 void EdgeDragDropManager::stop() {
-    running_ = false;
+    running_.store(false, std::memory_order_release);
     if (thread_id_ != 0) {
         PostThreadMessageW(thread_id_, WM_QUIT, 0, 0);
     }
@@ -301,12 +341,51 @@ void EdgeDragDropManager::update_edge_strips(const PeerId& local_peer_id, const 
 }
 
 void EdgeDragDropManager::trigger_received_drop(const std::vector<std::string>& saved_paths) {
-    if (saved_paths.empty() || thread_id_ == 0) return;
+    if (saved_paths.empty() || thread_id_ == 0 || !running_.load(std::memory_order_acquire)) return;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         pending_drop_paths_ = saved_paths;
     }
     PostThreadMessageW(thread_id_, WM_LAUNCH_OLE_DROP, 0, 0);
+}
+
+LRESULT CALLBACK EdgeDragDropManager::strip_wnd_proc(void* hwnd_ptr, unsigned int msg, uintptr_t wparam, intptr_t lparam) {
+    HWND hwnd = static_cast<HWND>(hwnd_ptr);
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);
+        if (cs && cs->lpCreateParams) {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        }
+        return DefWindowProcW(hwnd, msg, wparam, static_cast<LPARAM>(lparam));
+    }
+    if (msg == WM_NCHITTEST) {
+        auto* self = reinterpret_cast<EdgeDragDropManager*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        const bool lbtn_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        if (self && (self->ole_drag_active_.load(std::memory_order_acquire) ||
+                     (self->drag_from_outside_.load(std::memory_order_acquire) && lbtn_down))) {
+            return HTCLIENT;
+        }
+        return HTTRANSPARENT;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, static_cast<LPARAM>(lparam));
+}
+
+void EdgeDragDropManager::update_strip_hit_test(bool allow_drop_hit) {
+    if (strips_clickable_ == allow_drop_hit) return;
+    strips_clickable_ = allow_drop_hit;
+    for (void* h : strip_hwnds_) {
+        HWND hwnd = static_cast<HWND>(h);
+        if (!IsWindow(hwnd)) continue;
+        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (allow_drop_hit) {
+            ex &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+        } else {
+            ex |= static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
 }
 
 void EdgeDragDropManager::rebuild_windows_on_thread() {
@@ -316,6 +395,8 @@ void EdgeDragDropManager::rebuild_windows_on_thread() {
         DestroyWindow(hwnd);
     }
     strip_hwnds_.clear();
+    strips_clickable_ = false;
+    ole_drag_active_.store(false, std::memory_order_release);
 
     std::vector<SharedEdgeSegment> edges;
     {
@@ -331,12 +412,12 @@ void EdgeDragDropManager::rebuild_windows_on_thread() {
         const int h = std::max(2, std::abs(seg.os_y2 - seg.os_y1));
 
         HWND hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             L"DeskLinkEdgeDropStrip", L"", WS_POPUP,
-            x, y, w, h, nullptr, nullptr, hinst, nullptr);
+            x, y, w, h, nullptr, nullptr, hinst, this);
         if (hwnd) {
             SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
-            auto* dt = new EdgeStripDropTarget(seg, on_edge_drop_);
+            auto* dt = new EdgeStripDropTarget(seg, on_edge_drop_, &ole_drag_active_);
             RegisterDragDrop(hwnd, dt);
             dt->Release();
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -349,35 +430,87 @@ void EdgeDragDropManager::thread_proc() {
     OleInitialize(nullptr);
     thread_id_ = GetCurrentThreadId();
 
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpfnWndProc = reinterpret_cast<WNDPROC>(strip_wnd_proc);
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"DeskLinkEdgeDropStrip";
     RegisterClassExW(&wc);
 
-    MSG msg{};
-    while (running_ && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_UPDATE_EDGE_STRIPS) {
+    if (ready_event_) {
+        SetEvent(static_cast<HANDLE>(ready_event_));
+    }
+
+    auto process_msg = [&](const MSG& m) {
+        if (m.message == WM_UPDATE_EDGE_STRIPS) {
             rebuild_windows_on_thread();
-        } else if (msg.message == WM_LAUNCH_OLE_DROP) {
+        } else if (m.message == WM_LAUNCH_OLE_DROP) {
             std::vector<std::string> paths;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 paths = std::move(pending_drop_paths_);
                 pending_drop_paths_.clear();
             }
-            if (!paths.empty() && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+            if (!paths.empty()) {
                 auto* obj = new VirtualFileDataObject(paths);
-                auto* src = new SimpleDropSource();
-                DWORD eff = 0;
-                DoDragDrop(obj, src, DROPEFFECT_COPY, &eff);
-                src->Release();
+                if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
+                    auto* src = new SimpleDropSource();
+                    DWORD eff = 0;
+                    DoDragDrop(obj, src, DROPEFFECT_COPY, &eff);
+                    src->Release();
+                } else {
+                    if (SUCCEEDED(OleSetClipboard(obj))) {
+                        OleFlushClipboard();
+                    }
+                    log_info("EdgeDragDropManager: mouse button already released -> staged file(s) in clipboard");
+                }
                 obj->Release();
             }
         } else {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    };
+
+    while (running_.load(std::memory_order_acquire)) {
+        const DWORD wait_ms = strip_hwnds_.empty() ? INFINITE : 25U;
+        const DWORD wr = MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
+        if (wr == WAIT_FAILED) break;
+
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                running_.store(false, std::memory_order_release);
+                break;
+            }
+            process_msg(msg);
+        }
+        if (!running_.load(std::memory_order_acquire)) break;
+
+        if (!strip_hwnds_.empty()) {
+            const bool lbtn_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            if (lbtn_down && !prev_lbutton_down_) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                bool inside_strip = false;
+                for (void* h : strip_hwnds_) {
+                    RECT rc{};
+                    if (GetWindowRect(static_cast<HWND>(h), &rc) && PtInRect(&rc, pt)) {
+                        inside_strip = true;
+                        break;
+                    }
+                }
+                drag_from_outside_.store(!inside_strip, std::memory_order_release);
+            } else if (!lbtn_down && !ole_drag_active_.load(std::memory_order_acquire)) {
+                drag_from_outside_.store(false, std::memory_order_release);
+            }
+            prev_lbutton_down_ = lbtn_down;
+
+            const bool allow_hit = ole_drag_active_.load(std::memory_order_acquire) ||
+                                   (drag_from_outside_.load(std::memory_order_acquire) && lbtn_down);
+            update_strip_hit_test(allow_hit);
         }
     }
 

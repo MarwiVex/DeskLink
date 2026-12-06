@@ -1,4 +1,5 @@
 #include "ui/ui_window.h"
+#include "ui/i18n.h"
 #include "common/win_utils.h"
 
 #include <imgui.h>
@@ -15,44 +16,44 @@ void UiWindow::render_tab_network() {
         state_.pin_initialized = true;
     }
 
-    ImGui::SeparatorText("Network Profile Presets");
+    ImGui::SeparatorText(tr("net.sec_presets"));
     const char* preset_names[] = {
-        "Ethernet Ultra-Low Latency (0us coalesce, PCM16, 2.5ms)",
-        "Wi-Fi Resilient (2.5ms coalesce, Opus 96k + FEC, 10ms, 20ms jitter)",
-        "Mixed LAN (1ms coalesce, Opus 160k + FEC, 5ms, 10ms jitter)"
+        tr("net.preset_eth"),
+        tr("net.preset_wifi"),
+        tr("net.preset_mixed")
     };
     int preset_idx = static_cast<int>(cfg.network.preset);
     ImGui::SetNextItemWidth(470.0f);
-    if (ImGui::Combo("Preset", &preset_idx, preset_names, 3)) {
+    if (ImGui::Combo(tr_id("net.preset_label", "net_preset").c_str(), &preset_idx, preset_names, 3)) {
         app_.apply_network_preset(static_cast<NetworkPreset>(preset_idx));
     }
 
-    ImGui::SeparatorText("Security & Pairing (TOFU ECDSA P-256 + ECDH + AES-256-GCM)");
+    ImGui::SeparatorText(tr("net.sec_security"));
     ImGui::SetNextItemWidth(160.0f);
-    ImGui::InputText("Pairing PIN", state_.pairing_pin, sizeof(state_.pairing_pin));
+    ImGui::InputText(tr_id("net.pairing_pin", "net_pin").c_str(), state_.pairing_pin, sizeof(state_.pairing_pin));
     ImGui::SameLine();
-    if (ImGui::Button("Apply PIN")) {
+    if (ImGui::Button(tr_id("net.apply_pin", "net_apply_pin").c_str())) {
         cfg.network.pairing_pin = state_.pairing_pin;
         app_.update_config(cfg);
     }
     ImGui::SameLine();
-    if (ImGui::Checkbox("Require PIN on First Pair (TOFU)", &cfg.network.tofu_require_pin_first_pair)) {
+    if (ImGui::Checkbox(tr_id("net.require_pin", "net_req_pin").c_str(), &cfg.network.tofu_require_pin_first_pair)) {
         app_.update_config(cfg);
     }
 
-    if (ImGui::Checkbox("UDP Auto-Discovery", &cfg.network.auto_discovery)) {
+    if (ImGui::Checkbox(tr_id("net.auto_disc", "net_auto_disc").c_str(), &cfg.network.auto_discovery)) {
         app_.update_config(cfg);
     }
     ImGui::SameLine();
-    if (ImGui::Checkbox("mDNS (_desklink._udp.local)", &cfg.network.mdns_enabled)) {
+    if (ImGui::Checkbox(tr_id("net.mdns", "net_mdns").c_str(), &cfg.network.mdns_enabled)) {
         app_.update_config(cfg);
     }
     ImGui::SameLine();
-    if (ImGui::Checkbox("Dual-Stack IPv6", &cfg.network.ipv6_enabled)) {
+    if (ImGui::Checkbox(tr_id("net.ipv6", "net_ipv6").c_str(), &cfg.network.ipv6_enabled)) {
         app_.update_config(cfg);
     }
     ImGui::SameLine();
-    if (ImGui::Checkbox("DSCP QoS (EF)", &cfg.network.dscp_qos)) {
+    if (ImGui::Checkbox(tr_id("net.dscp", "net_dscp").c_str(), &cfg.network.dscp_qos)) {
         app_.update_config(cfg);
     }
 
@@ -68,43 +69,43 @@ void UiWindow::render_tab_network() {
         ips_str += local_ip6[i];
     }
     const std::string local_fp = app_.identity_store().local_fingerprint();
-    ImGui::TextDisabled("Local Peer ID: %s | Identity FP: %s",
+    ImGui::TextDisabled(tr("net.local_info"),
                         cfg.network.local_peer_id.c_str(),
-                        local_fp.empty() ? "uninitialized" : local_fp.c_str());
-    ImGui::TextDisabled("Local IPs: %s | Ports: RT=%u, Disc=%u, Bulk=%u, mDNS=5353",
-                        ips_str.empty() ? "none" : ips_str.c_str(),
+                        local_fp.empty() ? tr("net.uninit") : local_fp.c_str());
+    ImGui::TextDisabled(tr("net.ports_info"),
+                        ips_str.empty() ? tr("common.none") : ips_str.c_str(),
                         cfg.network.realtime_port,
                         cfg.network.discovery_port,
                         cfg.network.bulk_port);
 
-    ImGui::SeparatorText("Connect Manual Peer (Subnets / VLAN / IPv6 / Tailscale / ZeroTier)");
+    ImGui::SeparatorText(tr("net.sec_manual"));
     ImGui::SetNextItemWidth(160.0f);
-    ImGui::InputText("IP Address", state_.manual_ip, sizeof(state_.manual_ip));
+    ImGui::InputText(tr_id("net.ip_addr", "net_manual_ip").c_str(), state_.manual_ip, sizeof(state_.manual_ip));
     ImGui::SameLine();
     ImGui::SetNextItemWidth(90.0f);
-    ImGui::InputInt("Port", &state_.manual_port, 0);
+    ImGui::InputInt(tr_id("net.port", "net_manual_port").c_str(), &state_.manual_port, 0);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(140.0f);
-    ImGui::InputText("Label", state_.manual_label, sizeof(state_.manual_label));
+    ImGui::InputText(tr_id("net.label", "net_manual_label").c_str(), state_.manual_label, sizeof(state_.manual_label));
     ImGui::SameLine();
-    if (ImGui::Button("Connect Peer")) {
+    if (ImGui::Button(tr_id("net.connect_btn", "net_connect_btn").c_str())) {
         app_.connect_manual_peer(state_.manual_ip, static_cast<uint16_t>(state_.manual_port), state_.manual_label);
     }
 
-    ImGui::SeparatorText("Connected Peers & Live Telemetry");
+    ImGui::SeparatorText(tr("net.sec_peers"));
     const auto peers = app_.peer_manager().peers();
     if (peers.empty()) {
-        ImGui::TextDisabled("Waiting for peers on LAN, mDNS, or manual connection...");
+        ImGui::TextDisabled("%s", tr("net.waiting_peers"));
     } else {
         if (ImGui::BeginTable("PeerTelemetryTable", 8, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
-            ImGui::TableSetupColumn("Hostname");
-            ImGui::TableSetupColumn("IP / MAC");
-            ImGui::TableSetupColumn("State");
-            ImGui::TableSetupColumn("Trust");
-            ImGui::TableSetupColumn("RTT (ms)");
-            ImGui::TableSetupColumn("Jitter (ms)");
-            ImGui::TableSetupColumn("Loss / FEC");
-            ImGui::TableSetupColumn("TX / RX kbps");
+            ImGui::TableSetupColumn(tr("net.col_host"));
+            ImGui::TableSetupColumn(tr("net.col_ip_mac"));
+            ImGui::TableSetupColumn(tr("net.col_state"));
+            ImGui::TableSetupColumn(tr("net.col_trust"));
+            ImGui::TableSetupColumn(tr("net.col_rtt"));
+            ImGui::TableSetupColumn(tr("net.col_jitter"));
+            ImGui::TableSetupColumn(tr("net.col_loss_fec"));
+            ImGui::TableSetupColumn(tr("net.col_tx_rx"));
             ImGui::TableHeadersRow();
 
             for (const auto& p : peers) {
@@ -117,12 +118,12 @@ void UiWindow::render_tab_network() {
                 ImGui::TableNextColumn();
                 ImGui::Text("%s (%s)", p.ip.c_str(), p.has_mac ? format_mac(p.mac).c_str() : "-");
                 ImGui::TableNextColumn();
-                const char* st = "Disconnected";
+                const char* st = tr("net.st_disconnected");
                 ImVec4 col(0.6f, 0.6f, 0.6f, 1.0f);
-                if (p.state == PeerConnectionState::Connected) { st = "Connected"; col = ImVec4(0.2f, 0.9f, 0.4f, 1.0f); }
-                else if (p.state == PeerConnectionState::Handshaking) { st = "Handshaking"; col = ImVec4(0.95f, 0.8f, 0.2f, 1.0f); }
-                else if (p.state == PeerConnectionState::AuthFailed) { st = "PIN Mismatch"; col = ImVec4(0.95f, 0.3f, 0.3f, 1.0f); }
-                else if (p.state == PeerConnectionState::KeyMismatch) { st = "Key Mismatch!"; col = ImVec4(1.0f, 0.2f, 0.25f, 1.0f); }
+                if (p.state == PeerConnectionState::Connected) { st = tr("net.st_connected"); col = ImVec4(0.2f, 0.9f, 0.4f, 1.0f); }
+                else if (p.state == PeerConnectionState::Handshaking) { st = tr("net.st_handshaking"); col = ImVec4(0.95f, 0.8f, 0.2f, 1.0f); }
+                else if (p.state == PeerConnectionState::AuthFailed) { st = tr("net.st_auth_failed"); col = ImVec4(0.95f, 0.3f, 0.3f, 1.0f); }
+                else if (p.state == PeerConnectionState::KeyMismatch) { st = tr("net.st_key_mismatch"); col = ImVec4(1.0f, 0.2f, 0.25f, 1.0f); }
                 ImGui::TextColored(col, "%s", st);
                 ImGui::TableNextColumn();
                 ImGui::Text("%s", p.trusted_by_tofu ? "TOFU" : "PIN");
@@ -144,24 +145,24 @@ void UiWindow::render_tab_network() {
         const auto jit_hist = app_.peer_manager().peer_jitter_history(chart_peer);
         if (!rtt_hist.empty()) {
             ImGui::Spacing();
-            ImGui::PlotLines("RTT History (ms)", rtt_hist.data(), static_cast<int>(rtt_hist.size()),
+            ImGui::PlotLines(tr_id("net.rtt_hist", "net_rtt_plot").c_str(), rtt_hist.data(), static_cast<int>(rtt_hist.size()),
                              0, nullptr, 0.0f, 30.0f, ImVec2(ImGui::GetContentRegionAvail().x * 0.48f, 70.0f));
             ImGui::SameLine();
-            ImGui::PlotLines("Jitter History (ms)", jit_hist.data(), static_cast<int>(jit_hist.size()),
+            ImGui::PlotLines(tr_id("net.jitter_hist", "net_jit_plot").c_str(), jit_hist.data(), static_cast<int>(jit_hist.size()),
                              0, nullptr, 0.0f, 15.0f, ImVec2(ImGui::GetContentRegionAvail().x, 70.0f));
         }
     }
 
-    ImGui::SeparatorText("Trusted Peers (TOFU Public Key Store)");
+    ImGui::SeparatorText(tr("net.sec_trusted"));
     const auto trusted = app_.identity_store().trusted_peers();
     if (trusted.empty()) {
-        ImGui::TextDisabled("No TOFU peer keys stored yet. Pair with a peer using the PIN to pin its ECDSA P-256 identity.");
+        ImGui::TextDisabled("%s", tr("net.no_trusted"));
     } else if (ImGui::BeginTable("TrustedPeersTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
-        ImGui::TableSetupColumn("Hostname");
-        ImGui::TableSetupColumn("Peer ID");
-        ImGui::TableSetupColumn("ECDSA Fingerprint");
-        ImGui::TableSetupColumn("Trusted At");
-        ImGui::TableSetupColumn("Action");
+        ImGui::TableSetupColumn(tr("net.col_host"));
+        ImGui::TableSetupColumn(tr("net.col_peer_id"));
+        ImGui::TableSetupColumn(tr("net.col_fp"));
+        ImGui::TableSetupColumn(tr("net.col_trusted_at"));
+        ImGui::TableSetupColumn(tr("net.col_action"));
         ImGui::TableHeadersRow();
 
         for (const auto& tp : trusted) {
@@ -176,7 +177,7 @@ void UiWindow::render_tab_network() {
             ImGui::TableNextColumn();
             ImGui::Text("%s", tp.trusted_at.empty() ? "-" : tp.trusted_at.c_str());
             ImGui::TableNextColumn();
-            if (ImGui::Button("Revoke")) {
+            if (ImGui::Button(tr_id("net.revoke", "net_revoke_btn").c_str())) {
                 app_.identity_store().revoke_peer(tp.peer_id);
             }
             ImGui::PopID();

@@ -1,5 +1,5 @@
 #include "ui/ui_window.h"
-#include "audio/audio_playback.h"
+#include "ui/i18n.h"
 #include "common/win_utils.h"
 
 #include <imgui.h>
@@ -14,36 +14,42 @@ void UiWindow::render_tab_audio() {
     const auto peers = app_.peer_manager().peers();
     bool changed = false;
 
+    // Non-blocking device/process synchronization from background worker
+    sync_cached_devices();
     const uint64_t now_ms = qpc_now_us() / 1000ULL;
-    if (state_.cached_audio_devices.empty() || (now_ms - state_.last_enum_ms > 4000)) {
-        state_.cached_audio_devices = AudioPlayback::enumerate_render_devices();
-        state_.cached_processes = enumerate_running_processes();
+    if (!state_.devices_loaded || (now_ms - state_.last_enum_ms > 4000)) {
         state_.last_enum_ms = now_ms;
+        refresh_devices_async();
     }
 
-    changed |= ImGui::Checkbox("Enable LAN Audio Engine", &cfg.audio.enabled);
+    changed |= ImGui::Checkbox(tr_id("audio.enable", "audio_enable").c_str(), &cfg.audio.enabled);
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Hub Mode (Auto-receive from peers)", &cfg.audio.hub_mode);
+    changed |= ImGui::Checkbox(tr_id("audio.hub_mode", "audio_hub").c_str(), &cfg.audio.hub_mode);
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Auto-Ducking (Follow Focus)", &cfg.audio.auto_ducking_follow_focus);
+    changed |= ImGui::Checkbox(tr_id("audio.auto_ducking", "audio_ducking").c_str(), &cfg.audio.auto_ducking_follow_focus);
 
     if (cfg.audio.auto_ducking_follow_focus) {
         ImGui::SetNextItemWidth(200.0f);
-        changed |= ImGui::SliderFloat("Unfocused Volume Factor", &cfg.audio.ducking_factor, 0.0f, 1.0f, "%.2f");
+        changed |= slider_float_debounced(tr_id("audio.ducking_factor", "audio_ducking_factor").c_str(),
+                                          &cfg.audio.ducking_factor, 0.0f, 1.0f, "%.2f", state_.slider_draft);
     }
 
-    ImGui::SeparatorText("Local Capture, Format & Codec");
-    const char* sources[] = {"System Loopback (All Audio)", "Process Loopback (Win10/11 App)", "Microphone"};
+    ImGui::SeparatorText(tr("audio.sec_capture"));
+    const char* sources[] = {
+        tr("audio.src_system"),
+        tr("audio.src_process"),
+        tr("audio.src_mic")
+    };
     int src_idx = static_cast<int>(cfg.audio.capture_source);
     ImGui::SetNextItemWidth(260.0f);
-    if (ImGui::Combo("Capture Source", &src_idx, sources, 3)) {
+    if (ImGui::Combo(tr_id("audio.capture_source", "audio_capture_src").c_str(), &src_idx, sources, 3)) {
         cfg.audio.capture_source = static_cast<AudioCaptureSource>(src_idx);
         changed = true;
     }
 
     if (cfg.audio.capture_source == AudioCaptureSource::ProcessLoopback) {
         std::string cur_proc = cfg.audio.target_process_pid == 0
-            ? "Select Process..."
+            ? std::string(tr("audio.select_process"))
             : ("PID " + std::to_string(cfg.audio.target_process_pid));
         for (const auto& pr : state_.cached_processes) {
             if (pr.pid == cfg.audio.target_process_pid) {
@@ -52,7 +58,7 @@ void UiWindow::render_tab_audio() {
             }
         }
         ImGui::SetNextItemWidth(260.0f);
-        if (ImGui::BeginCombo("Target App", cur_proc.c_str())) {
+        if (ImGui::BeginCombo(tr_id("audio.target_app", "audio_target_app").c_str(), cur_proc.c_str())) {
             for (const auto& pr : state_.cached_processes) {
                 char item[160]{};
                 std::snprintf(item, sizeof(item), "%s (%u)", pr.name.c_str(), pr.pid);
@@ -64,37 +70,39 @@ void UiWindow::render_tab_audio() {
             ImGui::EndCombo();
         }
         ImGui::SameLine();
-        changed |= ImGui::Checkbox("Exclude selected app instead of isolate", &cfg.audio.process_loopback_exclude);
+        changed |= ImGui::Checkbox(tr_id("audio.exclude_app", "audio_exclude_app").c_str(),
+                                   &cfg.audio.process_loopback_exclude);
     }
 
     const char* codecs[] = {
-        "PCM16 Lossless (Ethernet)",
-        "Opus Ultra-Low-Latency + In-Band FEC (Wi-Fi/Mixed)",
-        "PCM24 Hi-Res Lossless (Ethernet)"
+        tr("audio.codec_pcm16"),
+        tr("audio.codec_opus"),
+        tr("audio.codec_pcm24")
     };
     int codec_idx = static_cast<int>(cfg.audio.default_codec);
     ImGui::SetNextItemWidth(300.0f);
-    if (ImGui::Combo("Default Codec", &codec_idx, codecs, 3)) {
+    if (ImGui::Combo(tr_id("audio.default_codec", "audio_default_codec").c_str(), &codec_idx, codecs, 3)) {
         cfg.audio.default_codec = static_cast<AudioCodecType>(codec_idx);
         changed = true;
     }
 
     ImGui::SameLine();
-    int jitter_ms = static_cast<int>(cfg.audio.initial_jitter_ms);
+    int jitter_ms = std::clamp(static_cast<int>(cfg.audio.initial_jitter_ms), 2, 100);
     ImGui::SetNextItemWidth(160.0f);
-    if (ImGui::SliderInt("Jitter Buffer (ms)", &jitter_ms, 2, 40)) {
+    if (slider_int_debounced(tr_id("audio.jitter_ms", "audio_jitter_ms").c_str(),
+                             &jitter_ms, 2, 100, "%d ms", state_.slider_draft)) {
         cfg.audio.initial_jitter_ms = static_cast<uint32_t>(jitter_ms);
         changed = true;
     }
 
     const char* frame_labels[] = {"2.5 ms", "5 ms", "10 ms", "20 ms"};
     const uint32_t frame_vals[] = {2500, 5000, 10000, 20000};
-    int frame_idx = 1;
+    int frame_idx = 2;
     for (int i = 0; i < 4; ++i) {
         if (frame_vals[i] == cfg.audio.frame_us) frame_idx = i;
     }
     ImGui::SetNextItemWidth(120.0f);
-    if (ImGui::Combo("Frame Size", &frame_idx, frame_labels, 4)) {
+    if (ImGui::Combo(tr_id("audio.frame_size", "audio_frame_size").c_str(), &frame_idx, frame_labels, 4)) {
         cfg.audio.frame_us = frame_vals[frame_idx];
         changed = true;
     }
@@ -103,7 +111,7 @@ void UiWindow::render_tab_audio() {
     const char* sr_labels[] = {"48 kHz", "96 kHz"};
     int sr_idx = (cfg.audio.sample_rate == 96000) ? 1 : 0;
     ImGui::SetNextItemWidth(110.0f);
-    if (ImGui::Combo("Sample Rate", &sr_idx, sr_labels, 2)) {
+    if (ImGui::Combo(tr_id("audio.sample_rate", "audio_sample_rate").c_str(), &sr_idx, sr_labels, 2)) {
         cfg.audio.sample_rate = (sr_idx == 1) ? 96000 : 48000;
         changed = true;
     }
@@ -112,40 +120,42 @@ void UiWindow::render_tab_audio() {
     const char* bd_labels[] = {"16-bit", "24-bit"};
     int bd_idx = (cfg.audio.bit_depth == 24) ? 1 : 0;
     ImGui::SetNextItemWidth(110.0f);
-    if (ImGui::Combo("Bit Depth", &bd_idx, bd_labels, 2)) {
+    if (ImGui::Combo(tr_id("audio.bit_depth", "audio_bit_depth").c_str(), &bd_idx, bd_labels, 2)) {
         cfg.audio.bit_depth = (bd_idx == 1) ? 24 : 16;
         changed = true;
     }
 
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("WASAPI Exclusive (fallback Shared)", &cfg.audio.exclusive_mode);
+    changed |= ImGui::Checkbox(tr_id("audio.exclusive_mode", "audio_exclusive").c_str(), &cfg.audio.exclusive_mode);
 
-    ImGui::SeparatorText("VAD / DTX Silence Suppression");
-    changed |= ImGui::Checkbox("Enable VAD / DTX Gate", &cfg.audio.vad_enabled);
+    ImGui::SeparatorText(tr("audio.sec_vad"));
+    changed |= ImGui::Checkbox(tr_id("audio.vad_enable", "audio_vad_enable").c_str(), &cfg.audio.vad_enabled);
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Comfort Noise (-85 dBFS)", &cfg.audio.comfort_noise_enabled);
+    changed |= ImGui::Checkbox(tr_id("audio.comfort_noise", "audio_comfort_noise").c_str(), &cfg.audio.comfort_noise_enabled);
     if (cfg.audio.vad_enabled) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(140.0f);
-        changed |= ImGui::SliderFloat("Threshold", &cfg.audio.vad_threshold_dbfs, -90.0f, -35.0f, "%.0f dBFS");
+        changed |= slider_float_debounced(tr_id("audio.vad_threshold", "audio_vad_thresh").c_str(),
+                                          &cfg.audio.vad_threshold_dbfs, -90.0f, -35.0f, "%.0f dBFS", state_.slider_draft);
         ImGui::SameLine();
         int hold_ms = static_cast<int>(cfg.audio.vad_hold_ms);
         ImGui::SetNextItemWidth(120.0f);
-        if (ImGui::SliderInt("Hold (ms)", &hold_ms, 50, 1000)) {
+        if (slider_int_debounced(tr_id("audio.vad_hold", "audio_vad_hold").c_str(),
+                                 &hold_ms, 50, 1000, "%d ms", state_.slider_draft)) {
             cfg.audio.vad_hold_ms = static_cast<uint32_t>(hold_ms);
             changed = true;
         }
     }
 
     // Playback device & Microphone forwarding
-    ImGui::SeparatorText("Output & Microphone Forwarding");
-    std::string cur_out = "Windows Default Render Device";
+    ImGui::SeparatorText(tr("audio.sec_output"));
+    std::string cur_out = tr("audio.win_default_render");
     for (const auto& d : state_.cached_audio_devices) {
         if (d.id == cfg.audio.output_device_id) { cur_out = d.name; break; }
     }
     ImGui::SetNextItemWidth(340.0f);
-    if (ImGui::BeginCombo("Main Audio Output", cur_out.c_str())) {
-        if (ImGui::Selectable("Windows Default Render Device", cfg.audio.output_device_id.empty())) {
+    if (ImGui::BeginCombo(tr_id("audio.main_output", "audio_main_out").c_str(), cur_out.c_str())) {
+        if (ImGui::Selectable(tr("audio.win_default_render"), cfg.audio.output_device_id.empty())) {
             cfg.audio.output_device_id.clear();
             changed = true;
         }
@@ -158,24 +168,24 @@ void UiWindow::render_tab_audio() {
         ImGui::EndCombo();
     }
 
-    changed |= ImGui::Checkbox("Forward Local Microphone", &cfg.audio.mic_enabled);
+    changed |= ImGui::Checkbox(tr_id("audio.forward_mic", "audio_fwd_mic").c_str(), &cfg.audio.mic_enabled);
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Mic Follows Focus", &cfg.audio.mic_follow_focus);
+    changed |= ImGui::Checkbox(tr_id("audio.mic_follow_focus", "audio_mic_focus").c_str(), &cfg.audio.mic_follow_focus);
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Push-to-Talk Only", &cfg.audio.mic_ptt_only);
+    changed |= ImGui::Checkbox(tr_id("audio.mic_ptt_only", "audio_mic_ptt").c_str(), &cfg.audio.mic_ptt_only);
 
-    std::string cur_mic_out = "Mix with Main Output (No VB-Cable selected)";
+    std::string cur_mic_out = tr("audio.mic_mix_none");
     for (const auto& d : state_.cached_audio_devices) {
         if (d.id == cfg.audio.mic_output_device_id) { cur_mic_out = d.name; break; }
     }
     ImGui::SetNextItemWidth(380.0f);
-    if (ImGui::BeginCombo("Remote Mic Output (Virtual Cable)", cur_mic_out.c_str())) {
-        if (ImGui::Selectable("Mix with Main Output", cfg.audio.mic_output_device_id.empty())) {
+    if (ImGui::BeginCombo(tr_id("audio.mic_output", "audio_mic_out").c_str(), cur_mic_out.c_str())) {
+        if (ImGui::Selectable(tr("audio.mic_mix_main"), cfg.audio.mic_output_device_id.empty())) {
             cfg.audio.mic_output_device_id.clear();
             changed = true;
         }
         for (const auto& d : state_.cached_audio_devices) {
-            std::string lbl = d.is_virtual_cable ? ("[Virtual Cable] " + d.name) : d.name;
+            std::string lbl = d.is_virtual_cable ? (std::string(tr("audio.virtual_cable_tag")) + d.name) : d.name;
             if (ImGui::Selectable(lbl.c_str(), d.id == cfg.audio.mic_output_device_id)) {
                 cfg.audio.mic_output_device_id = d.id;
                 changed = true;
@@ -184,18 +194,18 @@ void UiWindow::render_tab_audio() {
         ImGui::EndCombo();
     }
 
-    ImGui::SeparatorText("Audio Routing Matrix & Live Mixer");
+    ImGui::SeparatorText(tr("audio.sec_matrix"));
     if (peers.empty()) {
-        ImGui::TextDisabled("No peers discovered yet. Connect a peer to configure per-PC routing and mixer.");
+        ImGui::TextDisabled("%s", tr("audio.no_peers"));
     } else if (ImGui::BeginTable("AudioMatrix", 8, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
-        ImGui::TableSetupColumn("Peer");
-        ImGui::TableSetupColumn("Send -> Peer");
-        ImGui::TableSetupColumn("Recv <- Peer");
-        ImGui::TableSetupColumn("Codec");
-        ImGui::TableSetupColumn("Gain");
-        ImGui::TableSetupColumn("Mute");
-        ImGui::TableSetupColumn("VU / Jitter");
-        ImGui::TableSetupColumn("E2E Latency / FEC");
+        ImGui::TableSetupColumn(tr("audio.col_peer"));
+        ImGui::TableSetupColumn(tr("audio.col_send"));
+        ImGui::TableSetupColumn(tr("audio.col_recv"));
+        ImGui::TableSetupColumn(tr("audio.col_codec"));
+        ImGui::TableSetupColumn(tr("audio.col_gain"));
+        ImGui::TableSetupColumn(tr("audio.col_mute"));
+        ImGui::TableSetupColumn(tr("audio.col_vu_jitter"));
+        ImGui::TableSetupColumn(tr("audio.col_e2e_fec"));
         ImGui::TableHeadersRow();
 
         for (const auto& p : peers) {
@@ -222,7 +232,7 @@ void UiWindow::render_tab_audio() {
 
             ImGui::TableNextColumn();
             ImGui::SetNextItemWidth(100.0f);
-            changed |= ImGui::SliderFloat("##gain", &rc.gain, 0.0f, 2.0f, "%.2fx");
+            changed |= slider_float_debounced("##gain", &rc.gain, 0.0f, 2.0f, "%.2fx", state_.slider_draft);
 
             ImGui::TableNextColumn();
             changed |= ImGui::Checkbox("##mute", &rc.muted);

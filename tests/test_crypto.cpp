@@ -1,8 +1,10 @@
 #include "crypto/crypto_engine.h"
 #include "crypto/identity_store.h"
 
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <vector>
 
@@ -64,6 +66,23 @@ int main() {
     }
     fs::remove_all(tmp_dir, ec);
 
+    // 3b. Corrupt desklink_identity.dat is backed up to .corrupt.bak, not silently clobbered
+    {
+        const fs::path corrupt_dir = fs::temp_directory_path() / "desklink_v2_test_corrupt_id";
+        fs::remove_all(corrupt_dir, ec);
+        fs::create_directories(corrupt_dir, ec);
+        {
+            std::ofstream ofs(corrupt_dir / "desklink_identity.dat", std::ios::binary);
+            const std::string garbage = "CORRUPT_DPAPI_PAYLOAD";
+            ofs.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+        }
+        IdentityStore store_corrupt;
+        CHECK(store_corrupt.init(corrupt_dir.string()));
+        CHECK(!store_corrupt.local_public_key().empty());
+        CHECK(fs::exists(corrupt_dir / "desklink_identity.dat.corrupt.bak"));
+        fs::remove_all(corrupt_dir, ec);
+    }
+
     // 4. PIN proof verification
     const std::string pin = "482910";
     const auto proof_a = CryptoEngine::compute_pin_proof(pin, pub_a, pub_b, "peer_a");
@@ -80,31 +99,59 @@ int main() {
     CHECK(ka.tx_salt == kb.rx_salt);
     CHECK(ka.rx_salt == kb.tx_salt);
 
-    // 6. AES-256-GCM encryption/decryption & tamper/replay rejection
+    // 6. AES-256-GCM encryption/decryption, replay protection, and plane separation
     PeerCipher ca, cb;
     CHECK(ca.init(ka));
     CHECK(cb.init(kb));
 
+    constexpr uint64_t kUdpPlaneBit = (1ULL << 63);
     const uint8_t aad[4] = {0x44, 0x4C, 0x4B, 0x32};
     const std::string msg = "Low-latency encrypted KVM payload v2";
     std::vector<uint8_t> pkt1, pkt2, plain;
-    CHECK(ca.encrypt(10, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt1));
-    CHECK(ca.encrypt(12, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt2));
+    CHECK(ca.encrypt(kUdpPlaneBit | 10ULL, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt1));
+    CHECK(ca.encrypt(kUdpPlaneBit | 12ULL, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt2));
 
     uint64_t out_seq = 0;
     CHECK(cb.decrypt(pkt2.data(), pkt2.size(), aad, sizeof(aad), true, out_seq, plain));
-    CHECK(out_seq == 12);
+    CHECK(out_seq == (kUdpPlaneBit | 12ULL));
     CHECK(std::string(plain.begin(), plain.end()) == msg);
 
     CHECK(cb.decrypt(pkt1.data(), pkt1.size(), aad, sizeof(aad), true, out_seq, plain));
-    CHECK(out_seq == 10);
+    CHECK(out_seq == (kUdpPlaneBit | 10ULL));
 
+    // Replay rejection
     CHECK(!cb.decrypt(pkt2.data(), pkt2.size(), aad, sizeof(aad), true, out_seq, plain));
 
+    // Tampered ciphertext rejection
     std::vector<uint8_t> pkt3;
-    CHECK(ca.encrypt(13, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt3));
+    CHECK(ca.encrypt(kUdpPlaneBit | 13ULL, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt3));
     pkt3.back() ^= 0x01;
     CHECK(!cb.decrypt(pkt3.data(), pkt3.size(), aad, sizeof(aad), true, out_seq, plain));
+
+    // Forged UDP packet with seq = UINT64_MAX must fail AEAD AND NOT poison/block seq = 14
+    std::vector<uint8_t> forged_pkt = pkt3;
+    const uint64_t forged_seq = UINT64_MAX;
+    std::memcpy(forged_pkt.data(), &forged_seq, sizeof(forged_seq));
+    CHECK(!cb.decrypt(forged_pkt.data(), forged_pkt.size(), aad, sizeof(aad), true, out_seq, plain));
+
+    std::vector<uint8_t> pkt4;
+    CHECK(ca.encrypt(kUdpPlaneBit | 14ULL, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt4));
+    CHECK(cb.decrypt(pkt4.data(), pkt4.size(), aad, sizeof(aad), true, out_seq, plain));
+    CHECK(out_seq == (kUdpPlaneBit | 14ULL));
+    CHECK(std::string(plain.begin(), plain.end()) == msg);
+
+    // Bit-63 plane mismatch rejection
+    std::vector<uint8_t> pkt_tcp;
+    CHECK(ca.encrypt(14ULL, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt_tcp));
+    CHECK(!cb.decrypt(pkt_tcp.data(), pkt_tcp.size(), aad, sizeof(aad), true, out_seq, plain));
+    CHECK(cb.decrypt(pkt_tcp.data(), pkt_tcp.size(), aad, sizeof(aad), false, out_seq, plain));
+    CHECK(out_seq == 14ULL);
+
+    std::vector<uint8_t> pkt_udp;
+    CHECK(ca.encrypt(kUdpPlaneBit | 15ULL, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt_udp));
+    CHECK(!cb.decrypt(pkt_udp.data(), pkt_udp.size(), aad, sizeof(aad), false, out_seq, plain));
+    CHECK(cb.decrypt(pkt_udp.data(), pkt_udp.size(), aad, sizeof(aad), true, out_seq, plain));
+    CHECK(out_seq == (kUdpPlaneBit | 15ULL));
 
     std::cout << "test_crypto PASSED\n";
     return 0;

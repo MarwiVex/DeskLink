@@ -17,6 +17,7 @@
 #include "common/win_utils.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -47,6 +48,21 @@ WAVEFORMATEXTENSIBLE make_render_pcm_fmt(uint32_t sample_rate, uint16_t containe
     wf.Samples.wValidBitsPerSample = valid_bits;
     wf.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     wf.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+    return wf;
+}
+
+WAVEFORMATEXTENSIBLE make_render_float_fmt(uint32_t sample_rate) {
+    WAVEFORMATEXTENSIBLE wf{};
+    wf.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    wf.Format.nChannels = 2;
+    wf.Format.nSamplesPerSec = sample_rate;
+    wf.Format.wBitsPerSample = 32;
+    wf.Format.nBlockAlign = 8;
+    wf.Format.nAvgBytesPerSec = sample_rate * 8;
+    wf.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    wf.Samples.wValidBitsPerSample = 32;
+    wf.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    wf.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
     return wf;
 }
 } // namespace
@@ -159,9 +175,11 @@ void AudioPlayback::set_focused_peer(const PeerId& peer_id) {
     focused_peer_ = peer_id;
 }
 
-std::shared_ptr<AudioPlayback::PeerChannel> AudioPlayback::get_or_create_channel(const PeerId& peer_id, uint32_t stream_rate) {
+std::shared_ptr<AudioPlayback::PeerChannel> AudioPlayback::get_or_create_channel(
+    const PeerId& peer_id, uint8_t stream_id, uint32_t stream_rate) {
     std::lock_guard<std::mutex> lock(channels_mutex_);
-    auto it = channels_.find(peer_id);
+    const ChannelKey key{peer_id, stream_id};
+    auto it = channels_.find(key);
     if (it != channels_.end()) {
         if (it->second->rate == stream_rate) {
             return it->second;
@@ -169,41 +187,62 @@ std::shared_ptr<AudioPlayback::PeerChannel> AudioPlayback::get_or_create_channel
         auto ch = std::make_shared<PeerChannel>(stream_rate, initial_jitter_ms_.load(std::memory_order_relaxed));
         ch->gain = it->second->gain;
         ch->muted = it->second->muted;
-        channels_[peer_id] = ch;
+        channels_[key] = ch;
         return ch;
     }
     auto ch = std::make_shared<PeerChannel>(stream_rate, initial_jitter_ms_.load(std::memory_order_relaxed));
-    channels_[peer_id] = ch;
+    channels_[key] = ch;
     return ch;
 }
 
 void AudioPlayback::set_peer_mix(const PeerId& peer_id, float gain, bool muted) {
-    auto ch = get_or_create_channel(peer_id, target_sample_rate_);
+    auto ch = get_or_create_channel(peer_id, 0, target_sample_rate_);
     ch->gain = std::clamp(gain, 0.0f, 2.0f);
     ch->muted = muted;
 }
 
 void AudioPlayback::push_peer_pcm(const PeerId& peer_id, const float* interleaved_stereo,
                                   size_t frames_per_ch, uint32_t stream_sample_rate) {
-    auto ch = get_or_create_channel(peer_id, stream_sample_rate == 96000 ? 96000 : 48000);
+    push_peer_pcm(peer_id, 0, interleaved_stereo, frames_per_ch, stream_sample_rate);
+}
+
+void AudioPlayback::push_peer_pcm(const PeerId& peer_id, uint8_t stream_id, const float* interleaved_stereo,
+                                  size_t frames_per_ch, uint32_t stream_sample_rate) {
+    const uint32_t rate = (stream_sample_rate == 96000) ? 96000 : 48000;
+    auto ch = get_or_create_channel(peer_id, stream_id, rate);
     ch->jitter.push_frame(interleaved_stereo, frames_per_ch);
 }
 
 void AudioPlayback::remove_peer(const PeerId& peer_id) {
     std::lock_guard<std::mutex> lock(channels_mutex_);
-    channels_.erase(peer_id);
+    for (auto it = channels_.begin(); it != channels_.end();) {
+        if (it->first.first == peer_id) {
+            it = channels_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 PeerAudioPlaybackStats AudioPlayback::get_peer_stats(const PeerId& peer_id) const {
     PeerAudioPlaybackStats stats;
     stats.wasapi_period_ms = wasapi_period_ms_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(channels_mutex_);
-    auto it = channels_.find(peer_id);
-    if (it != channels_.end()) {
-        stats.vu_left = it->second->vu_l;
-        stats.vu_right = it->second->vu_r;
-        stats.jitter_depth_ms = it->second->jitter.current_depth_ms();
-        stats.underruns = it->second->jitter.underruns();
+    auto it0 = channels_.find(ChannelKey{peer_id, uint8_t{0}});
+    if (it0 != channels_.end()) {
+        stats.vu_left = it0->second->vu_l;
+        stats.vu_right = it0->second->vu_r;
+        stats.jitter_depth_ms = it0->second->jitter.current_depth_ms();
+        stats.underruns = it0->second->jitter.underruns();
+    }
+    auto it1 = channels_.find(ChannelKey{peer_id, uint8_t{1}});
+    if (it1 != channels_.end()) {
+        stats.vu_left = std::max(stats.vu_left, it1->second->vu_l);
+        stats.vu_right = std::max(stats.vu_right, it1->second->vu_r);
+        if (it0 == channels_.end()) {
+            stats.jitter_depth_ms = it1->second->jitter.current_depth_ms();
+        }
+        stats.underruns += it1->second->jitter.underruns();
     }
     return stats;
 }
@@ -219,8 +258,7 @@ void AudioPlayback::playback_thread_proc() {
     IAudioClient* client = nullptr;
     IAudioRenderClient* render = nullptr;
     WAVEFORMATEX* mix_fmt = nullptr;
-    WAVEFORMATEXTENSIBLE excl_fmt = make_render_pcm_fmt(
-        target_sample_rate_, target_bit_depth_ == 24 ? 32 : 16, target_bit_depth_ == 24 ? 24 : 16);
+    WAVEFORMATEXTENSIBLE chosen_excl_fmt{};
     bool owns_mix_fmt = false;
 
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -249,36 +287,63 @@ void AudioPlayback::playback_thread_proc() {
     if (SUCCEEDED(hr) && client && mix_fmt && audio_event) {
         bool initialized = false;
         if (exclusive_mode_ && device) {
-            REFERENCE_TIME def_period = 0, min_period = 0;
-            client->GetDevicePeriod(&def_period, &min_period);
-            if (min_period == 0) min_period = 100000;
-            hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    min_period, min_period, &excl_fmt.Format, nullptr);
-            if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
-                UINT32 frames = 0;
-                client->GetBufferSize(&frames);
-                client->Release();
-                client = nullptr;
-                device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
-                if (client) {
-                    const REFERENCE_TIME aligned_hns = static_cast<REFERENCE_TIME>(
-                        (10000000.0 * frames / excl_fmt.Format.nSamplesPerSec) + 0.5);
-                    hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                            aligned_hns, aligned_hns, &excl_fmt.Format, nullptr);
+            const std::array<WAVEFORMATEXTENSIBLE, 4> candidates = (target_bit_depth_ == 24)
+                ? std::array<WAVEFORMATEXTENSIBLE, 4>{
+                    make_render_pcm_fmt(target_sample_rate_, 32, 24),
+                    make_render_pcm_fmt(target_sample_rate_, 24, 24),
+                    make_render_float_fmt(target_sample_rate_),
+                    make_render_pcm_fmt(target_sample_rate_, 16, 16)
+                }
+                : std::array<WAVEFORMATEXTENSIBLE, 4>{
+                    make_render_pcm_fmt(target_sample_rate_, 16, 16),
+                    make_render_pcm_fmt(target_sample_rate_, 32, 24),
+                    make_render_pcm_fmt(target_sample_rate_, 24, 24),
+                    make_render_float_fmt(target_sample_rate_)
+                };
+
+            bool found_excl_fmt = false;
+            for (const auto& cand : candidates) {
+                if (client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &cand.Format, nullptr) == S_OK) {
+                    chosen_excl_fmt = cand;
+                    found_excl_fmt = true;
+                    break;
                 }
             }
-            if (SUCCEEDED(hr) && client) {
-                if (owns_mix_fmt && mix_fmt) { CoTaskMemFree(mix_fmt); owns_mix_fmt = false; }
-                mix_fmt = &excl_fmt.Format;
-                initialized = true;
-                using_exclusive = true;
-                log_info("AudioPlayback: WASAPI Exclusive mode active (" +
-                         std::to_string(excl_fmt.Format.nSamplesPerSec) + " Hz, " +
-                         std::to_string(excl_fmt.Samples.wValidBitsPerSample) + "-bit)");
+
+            if (found_excl_fmt) {
+                REFERENCE_TIME def_period = 0, min_period = 0;
+                client->GetDevicePeriod(&def_period, &min_period);
+                REFERENCE_TIME req_period = (min_period > 0) ? min_period : (def_period > 0 ? def_period : 100000);
+                hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                        req_period, req_period, &chosen_excl_fmt.Format, nullptr);
+                if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+                    UINT32 frames = 0;
+                    client->GetBufferSize(&frames);
+                    client->Release();
+                    client = nullptr;
+                    device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+                    if (client) {
+                        const REFERENCE_TIME aligned_hns = static_cast<REFERENCE_TIME>(
+                            (10000000.0 * frames / chosen_excl_fmt.Format.nSamplesPerSec) + 0.5);
+                        hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                                aligned_hns, aligned_hns, &chosen_excl_fmt.Format, nullptr);
+                    }
+                }
+                if (SUCCEEDED(hr) && client) {
+                    if (owns_mix_fmt && mix_fmt) { CoTaskMemFree(mix_fmt); owns_mix_fmt = false; }
+                    mix_fmt = &chosen_excl_fmt.Format;
+                    initialized = true;
+                    using_exclusive = true;
+                    log_info("AudioPlayback: WASAPI Exclusive mode active (" +
+                             std::to_string(chosen_excl_fmt.Format.nSamplesPerSec) + " Hz, " +
+                             std::to_string(chosen_excl_fmt.Samples.wValidBitsPerSample) + "-bit)");
+                } else {
+                    log_warn("AudioPlayback: Exclusive Initialize failed, falling back to Shared mode");
+                    if (client) { client->Release(); client = nullptr; }
+                    device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+                }
             } else {
-                log_warn("AudioPlayback: Exclusive mode failed, falling back to Shared mode");
-                if (client) { client->Release(); client = nullptr; }
-                device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+                log_warn("AudioPlayback: Exclusive format unsupported by endpoint, falling back to Shared mode");
             }
         }
 
@@ -300,6 +365,12 @@ void AudioPlayback::playback_thread_proc() {
             client->GetBufferSize(&buffer_frames);
             hr = client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&render));
         }
+        if (SUCCEEDED(hr) && render && using_exclusive && buffer_frames > 0) {
+            BYTE* pre_ptr = nullptr;
+            if (SUCCEEDED(render->GetBuffer(buffer_frames, &pre_ptr)) && pre_ptr) {
+                render->ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT);
+            }
+        }
         if (SUCCEEDED(hr) && render) {
             hr = client->Start();
         }
@@ -307,17 +378,28 @@ void AudioPlayback::playback_thread_proc() {
 
     if (SUCCEEDED(hr) && render && mix_fmt) {
         const uint16_t out_ch = std::max<uint16_t>(1, mix_fmt->nChannels);
+        const bool is_ext = (mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE);
         const bool out_float = (mix_fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
-                               (mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
-                                reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix_fmt)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+                               (is_ext && reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix_fmt)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+        const uint16_t valid_bits = is_ext
+            ? std::clamp<uint16_t>(reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix_fmt)->Samples.wValidBitsPerSample, 1, 32)
+            : mix_fmt->wBitsPerSample;
 
         std::vector<float> mix_buf;
         std::vector<float> ch_buf;
+        std::vector<float> resampled_buf;
+        std::vector<std::pair<ChannelKey, std::shared_ptr<PeerChannel>>> snapshot;
+        mix_buf.reserve(8192);
+        ch_buf.reserve(8192);
+        resampled_buf.reserve(8192);
+        snapshot.reserve(16);
+
         HANDLE waits[2] = {static_cast<HANDLE>(stop_event_), audio_event};
 
         while (running_.load(std::memory_order_acquire)) {
             const DWORD w = WaitForMultipleObjects(2, waits, FALSE, 25);
             if (w == WAIT_OBJECT_0 || !running_.load(std::memory_order_acquire)) break;
+            if (using_exclusive && w != WAIT_OBJECT_0 + 1) continue;
 
             UINT32 padding = 0;
             if (!using_exclusive) {
@@ -331,14 +413,13 @@ void AudioPlayback::playback_thread_proc() {
             BYTE* out_ptr = nullptr;
             if (FAILED(render->GetBuffer(avail, &out_ptr)) || !out_ptr) continue;
 
-            mix_buf.assign(avail * 2, 0.0f);
+            mix_buf.assign(static_cast<size_t>(avail) * 2, 0.0f);
 
-            std::vector<std::pair<PeerId, std::shared_ptr<PeerChannel>>> snapshot;
+            snapshot.clear();
             {
                 std::lock_guard<std::mutex> lock(channels_mutex_);
-                snapshot.reserve(channels_.size());
-                for (const auto& [id, ch] : channels_) {
-                    snapshot.emplace_back(id, ch);
+                for (const auto& [key, ch] : channels_) {
+                    snapshot.emplace_back(key, ch);
                 }
             }
 
@@ -350,39 +431,66 @@ void AudioPlayback::playback_thread_proc() {
             const bool duck = auto_ducking_.load(std::memory_order_relaxed);
             const float duck_f = ducking_factor_.load(std::memory_order_relaxed);
 
-            for (auto& [pid, ch] : snapshot) {
-                const double rate_ratio = static_cast<double>(ch->rate) / static_cast<double>(mix_fmt->nSamplesPerSec);
-                const size_t src_frames = std::max<size_t>(1, static_cast<size_t>(std::ceil(static_cast<double>(avail) * rate_ratio)));
-                ch_buf.resize(src_frames * 2);
+            for (auto& [key, ch] : snapshot) {
+                const uint32_t out_rate = mix_fmt->nSamplesPerSec;
+                const float* src_ptr = nullptr;
+                size_t popped = 0;
+                size_t expected_pop = avail;
 
-                const size_t popped = ch->jitter.pop_frames(ch_buf.data(), src_frames);
-                if (popped == 0) {
-                    ch->vu_l *= 0.85f;
-                    ch->vu_r *= 0.85f;
-                    continue;
+                if (ch->rate == out_rate) {
+                    ch_buf.resize(static_cast<size_t>(avail) * 2);
+                    popped = ch->jitter.pop_frames(ch_buf.data(), avail);
+                    if (popped == 0 && !ch->jitter.is_started()) {
+                        ch->vu_l *= 0.85f;
+                        ch->vu_r *= 0.85f;
+                        continue;
+                    }
+                    src_ptr = ch_buf.data();
+                } else {
+                    const size_t needed = ch->resampler.required_input_frames(avail, ch->rate, out_rate);
+                    expected_pop = needed;
+                    if (needed > 0) {
+                        ch_buf.resize(needed * 2);
+                        popped = ch->jitter.pop_frames(ch_buf.data(), needed);
+                        if (popped == 0 && !ch->jitter.is_started()) {
+                            ch->vu_l *= 0.85f;
+                            ch->vu_r *= 0.85f;
+                            continue;
+                        }
+                    } else if (!ch->jitter.is_started()) {
+                        ch->vu_l *= 0.85f;
+                        ch->vu_r *= 0.85f;
+                        continue;
+                    }
+                    resampled_buf.clear();
+                    ch->resampler.process(ch_buf.data(), needed, ch->rate, out_rate, resampled_buf);
+                    if (resampled_buf.size() < static_cast<size_t>(avail) * 2) {
+                        resampled_buf.resize(static_cast<size_t>(avail) * 2, 0.0f);
+                    }
+                    src_ptr = resampled_buf.data();
                 }
 
                 float eff_gain = ch->muted ? 0.0f : ch->gain;
-                if (duck && !focus.empty() && pid != focus) {
+                if (duck && !focus.empty() && key.first != focus) {
                     eff_gain *= duck_f;
                 }
 
                 float peak_l = 0.0f, peak_r = 0.0f;
                 for (UINT32 i = 0; i < avail; ++i) {
-                    const double src_pos = static_cast<double>(i) * rate_ratio;
-                    const size_t s0 = std::min<size_t>(static_cast<size_t>(src_pos), src_frames - 1);
-                    const size_t s1 = std::min<size_t>(s0 + 1, src_frames - 1);
-                    const float frac = static_cast<float>(src_pos - static_cast<double>(s0));
-
-                    const float sl = (ch_buf[s0 * 2] + (ch_buf[s1 * 2] - ch_buf[s0 * 2]) * frac) * eff_gain;
-                    const float sr = (ch_buf[s0 * 2 + 1] + (ch_buf[s1 * 2 + 1] - ch_buf[s0 * 2 + 1]) * frac) * eff_gain;
+                    const float sl = src_ptr[i * 2] * eff_gain;
+                    const float sr = src_ptr[i * 2 + 1] * eff_gain;
                     mix_buf[i * 2] += sl;
                     mix_buf[i * 2 + 1] += sr;
                     peak_l = std::max(peak_l, std::abs(sl));
                     peak_r = std::max(peak_r, std::abs(sr));
                 }
-                ch->vu_l = ch->vu_l * 0.6f + std::clamp(peak_l, 0.0f, 1.0f) * 0.4f;
-                ch->vu_r = ch->vu_r * 0.6f + std::clamp(peak_r, 0.0f, 1.0f) * 0.4f;
+                if (popped == 0 && expected_pop > 0) {
+                    ch->vu_l *= 0.85f;
+                    ch->vu_r *= 0.85f;
+                } else {
+                    ch->vu_l = ch->vu_l * 0.6f + std::clamp(peak_l, 0.0f, 1.0f) * 0.4f;
+                    ch->vu_r = ch->vu_r * 0.6f + std::clamp(peak_r, 0.0f, 1.0f) * 0.4f;
+                }
             }
 
             for (UINT32 i = 0; i < avail; ++i) {
@@ -390,22 +498,49 @@ void AudioPlayback::playback_thread_proc() {
                 float r = mix_buf[i * 2 + 1];
                 if (std::abs(l) > 0.98f) l = std::tanh(l);
                 if (std::abs(r) > 0.98f) r = std::tanh(r);
+                l = std::clamp(l, -1.0f, 1.0f);
+                r = std::clamp(r, -1.0f, 1.0f);
 
                 if (out_float && mix_fmt->wBitsPerSample == 32) {
-                    float* dst = reinterpret_cast<float*>(out_ptr) + i * out_ch;
+                    float* dst = reinterpret_cast<float*>(out_ptr) + static_cast<size_t>(i) * out_ch;
                     dst[0] = l;
                     if (out_ch >= 2) dst[1] = r;
                     for (UINT16 c = 2; c < out_ch; ++c) dst[c] = 0.0f;
                 } else if (!out_float && mix_fmt->wBitsPerSample == 32) {
-                    // 24-in-32 or 32-bit integer PCM
-                    int32_t* dst = reinterpret_cast<int32_t*>(out_ptr) + i * out_ch;
-                    dst[0] = static_cast<int32_t>(std::llround(static_cast<double>(std::clamp(l, -1.0f, 1.0f)) * 2147483647.0));
-                    if (out_ch >= 2) {
-                        dst[1] = static_cast<int32_t>(std::llround(static_cast<double>(std::clamp(r, -1.0f, 1.0f)) * 2147483647.0));
-                    }
+                    // 24-in-32 or 32-bit integer PCM respecting wValidBitsPerSample
+                    int32_t* dst = reinterpret_cast<int32_t*>(out_ptr) + static_cast<size_t>(i) * out_ch;
+                    const uint16_t vb = std::clamp<uint16_t>(valid_bits, 16, 32);
+                    const int64_t max_pos = (1LL << (vb - 1)) - 1;
+                    const int64_t min_neg = -(1LL << (vb - 1));
+                    const uint16_t shift = static_cast<uint16_t>(32 - vb);
+                    auto pack32 = [&](float s) -> int32_t {
+                        const int64_t q = std::clamp<int64_t>(
+                            std::llround(static_cast<double>(s) * static_cast<double>(max_pos)), min_neg, max_pos);
+                        return static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(q)) << shift);
+                    };
+                    dst[0] = pack32(l);
+                    if (out_ch >= 2) dst[1] = pack32(r);
                     for (UINT16 c = 2; c < out_ch; ++c) dst[c] = 0;
+                } else if (!out_float && mix_fmt->wBitsPerSample == 24) {
+                    // 24-bit packed (3-byte little-endian PCM)
+                    uint8_t* dst = out_ptr + static_cast<size_t>(i) * out_ch * 3;
+                    auto write24 = [](uint8_t* p, float s) {
+                        const int32_t v = std::clamp<int32_t>(
+                            static_cast<int32_t>(std::llround(static_cast<double>(s) * 8388607.0)),
+                            -8388608, 8388607);
+                        p[0] = static_cast<uint8_t>(v & 0xFF);
+                        p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+                        p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+                    };
+                    write24(dst, l);
+                    if (out_ch >= 2) write24(dst + 3, r);
+                    for (UINT16 c = 2; c < out_ch; ++c) {
+                        dst[c * 3 + 0] = 0;
+                        dst[c * 3 + 1] = 0;
+                        dst[c * 3 + 2] = 0;
+                    }
                 } else if (mix_fmt->wBitsPerSample == 16) {
-                    int16_t* dst = reinterpret_cast<int16_t*>(out_ptr) + i * out_ch;
+                    int16_t* dst = reinterpret_cast<int16_t*>(out_ptr) + static_cast<size_t>(i) * out_ch;
                     dst[0] = static_cast<int16_t>(std::lrint(l * 32767.0f));
                     if (out_ch >= 2) dst[1] = static_cast<int16_t>(std::lrint(r * 32767.0f));
                     for (UINT16 c = 2; c < out_ch; ++c) dst[c] = 0;

@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
 
 #include "network/mdns.h"
 #include "common/logger.h"
@@ -15,8 +16,12 @@
 #include "network/transport.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <set>
 #include <sstream>
 
 namespace desklink {
@@ -99,6 +104,72 @@ bool read_dns_name(const uint8_t* data, size_t len, size_t& pos, std::string& ou
     }
     return false;
 }
+
+std::string normalize_dns_name(std::string s) {
+    while (!s.empty() && s.back() == '.') {
+        s.pop_back();
+    }
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+bool ends_with_str(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::vector<in_addr> get_active_ipv4_ifaces() {
+    std::vector<in_addr> ifaces;
+    ULONG buf_len = 16384;
+    std::vector<uint8_t> buf(buf_len);
+    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ULONG ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, nullptr, addrs, &buf_len);
+    if (ret == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(buf_len);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, nullptr, addrs, &buf_len);
+    }
+    if (ret != NO_ERROR) return ifaces;
+
+    std::set<uint32_t> seen;
+    for (auto* a = addrs; a != nullptr; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (auto* u = a->FirstUnicastAddress; u != nullptr; u = u->Next) {
+            if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET) {
+                auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+                if (seen.insert(sin->sin_addr.s_addr).second) {
+                    ifaces.push_back(sin->sin_addr);
+                }
+            }
+        }
+    }
+    return ifaces;
+}
+
+std::vector<ULONG> get_active_ipv6_ifindices() {
+    std::vector<ULONG> indices;
+    ULONG buf_len = 32768;
+    std::vector<uint8_t> buf(buf_len);
+    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ULONG ret = GetAdaptersAddresses(AF_INET6, GAA_FLAG_INCLUDE_PREFIX, nullptr, addrs, &buf_len);
+    if (ret == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(buf_len);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        ret = GetAdaptersAddresses(AF_INET6, GAA_FLAG_INCLUDE_PREFIX, nullptr, addrs, &buf_len);
+    }
+    if (ret != NO_ERROR) return indices;
+
+    std::set<ULONG> seen;
+    for (auto* a = addrs; a != nullptr; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (a->Ipv6IfIndex != 0 && seen.insert(a->Ipv6IfIndex).second) {
+            indices.push_back(a->Ipv6IfIndex);
+        }
+    }
+    return indices;
+}
 } // namespace
 
 MdnsService::~MdnsService() {
@@ -130,7 +201,24 @@ std::vector<uint8_t> MdnsService::build_announce_packet(const MdnsPeerRecord& re
     const std::string instance_name = rec.hostname + "-" + rec.peer_id.substr(0, 6) + "." + kServiceType;
     const std::string host_target = rec.hostname + ".local";
 
-    const uint16_t ancount = 3 + static_cast<uint16_t>(ipv4s.size() + ipv6s.size());
+    std::vector<in_addr> valid_v4;
+    for (const auto& ip : ipv4s) {
+        in_addr addr{};
+        if (inet_pton(AF_INET, ip.c_str(), &addr) == 1) {
+            valid_v4.push_back(addr);
+        }
+    }
+    std::vector<in6_addr> valid_v6;
+    for (const auto& ip6 : ipv6s) {
+        const auto pct = ip6.find('%');
+        const std::string clean_ip6 = (pct == std::string::npos) ? ip6 : ip6.substr(0, pct);
+        in6_addr addr6{};
+        if (inet_pton(AF_INET6, clean_ip6.c_str(), &addr6) == 1) {
+            valid_v6.push_back(addr6);
+        }
+    }
+
+    const uint16_t ancount = 3 + static_cast<uint16_t>(valid_v4.size() + valid_v6.size());
     write_be16(buf, 0);      // ID
     write_be16(buf, 0x8400); // Response, Authoritative
     write_be16(buf, 0);      // QDCOUNT
@@ -182,9 +270,7 @@ std::vector<uint8_t> MdnsService::build_announce_packet(const MdnsPeerRecord& re
     buf.insert(buf.end(), txt_rdata.begin(), txt_rdata.end());
 
     // 4. A records
-    for (const auto& ip : ipv4s) {
-        in_addr addr{};
-        if (inet_pton(AF_INET, ip.c_str(), &addr) != 1) continue;
+    for (const auto& addr : valid_v4) {
         write_dns_name(buf, host_target);
         write_be16(buf, kDnsTypeA);
         write_be16(buf, kDnsClassIN | 0x8000);
@@ -195,9 +281,7 @@ std::vector<uint8_t> MdnsService::build_announce_packet(const MdnsPeerRecord& re
     }
 
     // 5. AAAA records
-    for (const auto& ip6 : ipv6s) {
-        in6_addr addr6{};
-        if (inet_pton(AF_INET6, ip6.c_str(), &addr6) != 1) continue;
+    for (const auto& addr6 : valid_v6) {
         write_dns_name(buf, host_target);
         write_be16(buf, kDnsTypeAAAA);
         write_be16(buf, kDnsClassIN | 0x8000);
@@ -228,6 +312,9 @@ bool MdnsService::parse_packet(const uint8_t* data, size_t len,
         return false;
     }
 
+    const std::string service_key = normalize_dns_name(kServiceType);
+    const std::string service_suffix = "." + service_key;
+
     for (uint16_t i = 0; i < qd; ++i) {
         std::string qname;
         uint16_t qtype = 0, qclass = 0;
@@ -236,15 +323,29 @@ bool MdnsService::parse_packet(const uint8_t* data, size_t len,
             !read_be16(data, len, pos, qclass)) {
             return false;
         }
-        if (qname == kServiceType && (qtype == kDnsTypePTR || qtype == 255)) {
+        if (normalize_dns_name(qname) == service_key && (qtype == kDnsTypePTR || qtype == 255)) {
             out_is_query_for_desklink = true;
         }
     }
 
-    MdnsPeerRecord parsed{};
-    std::string a_ip;
-    std::string aaaa_ip;
-    bool saw_desklink = false;
+    struct SrvInfo {
+        uint16_t port = 0;
+        std::string target;
+    };
+    struct TxtInfo {
+        PeerId peer_id;
+        std::string hostname;
+        uint16_t rt_port = 0;
+        uint16_t bulk_port = 0;
+        bool has_rt = false;
+        bool has_bulk = false;
+    };
+
+    std::set<std::string> desklink_instances;
+    std::map<std::string, SrvInfo> srv_by_name;
+    std::map<std::string, TxtInfo> txt_by_name;
+    std::map<std::string, std::string> a_by_name;
+    std::map<std::string, std::string> aaaa_by_name;
 
     const uint32_t total_rr = static_cast<uint32_t>(an) + ns + ar;
     for (uint32_t i = 0; i < total_rr && pos < len; ++i) {
@@ -260,12 +361,16 @@ bool MdnsService::parse_packet(const uint8_t* data, size_t len,
             return false;
         }
         const size_t rdata_end = pos + rdlen;
+        const std::string owner = normalize_dns_name(rr_name);
 
-        if (rtype == kDnsTypePTR && rr_name == kServiceType) {
+        if (rtype == kDnsTypePTR && owner == service_key) {
             std::string target;
             size_t tmp = pos;
             if (read_dns_name(data, len, tmp, target)) {
-                saw_desklink = true;
+                const std::string tnorm = normalize_dns_name(target);
+                if (!tnorm.empty()) {
+                    desklink_instances.insert(tnorm);
+                }
             }
         } else if (rtype == kDnsTypeSRV) {
             uint16_t prio = 0, weight = 0, port = 0;
@@ -275,9 +380,13 @@ bool MdnsService::parse_packet(const uint8_t* data, size_t len,
                 read_be16(data, len, tmp, weight) &&
                 read_be16(data, len, tmp, port) &&
                 read_dns_name(data, len, tmp, target)) {
-                parsed.realtime_port = port;
+                srv_by_name[owner] = SrvInfo{port, normalize_dns_name(target)};
+                if (ends_with_str(owner, service_suffix)) {
+                    desklink_instances.insert(owner);
+                }
             }
         } else if (rtype == kDnsTypeTXT) {
+            TxtInfo& txt = txt_by_name[owner];
             size_t tpos = pos;
             while (tpos < rdata_end) {
                 const uint8_t slen = data[tpos++];
@@ -288,29 +397,76 @@ bool MdnsService::parse_packet(const uint8_t* data, size_t len,
                 if (eq != std::string::npos) {
                     const std::string k = kv.substr(0, eq);
                     const std::string v = kv.substr(eq + 1);
-                    if (k == "id") { parsed.peer_id = v; saw_desklink = true; }
-                    else if (k == "host") parsed.hostname = v;
-                    else if (k == "rt") parsed.realtime_port = static_cast<uint16_t>(std::atoi(v.c_str()));
-                    else if (k == "bulk") parsed.bulk_port = static_cast<uint16_t>(std::atoi(v.c_str()));
+                    if (k == "id") txt.peer_id = v;
+                    else if (k == "host") txt.hostname = v;
+                    else if (k == "rt") {
+                        txt.rt_port = static_cast<uint16_t>(std::atoi(v.c_str()));
+                        txt.has_rt = true;
+                    } else if (k == "bulk") {
+                        txt.bulk_port = static_cast<uint16_t>(std::atoi(v.c_str()));
+                        txt.has_bulk = true;
+                    }
                 }
+            }
+            if (ends_with_str(owner, service_suffix) && !txt.peer_id.empty()) {
+                desklink_instances.insert(owner);
             }
         } else if (rtype == kDnsTypeA && rdlen == 4) {
             char ip_buf[INET_ADDRSTRLEN]{};
             if (inet_ntop(AF_INET, data + pos, ip_buf, sizeof(ip_buf))) {
-                a_ip = ip_buf;
+                a_by_name.try_emplace(owner, ip_buf);
             }
         } else if (rtype == kDnsTypeAAAA && rdlen == 16) {
             char ip_buf[INET6_ADDRSTRLEN]{};
             if (inet_ntop(AF_INET6, data + pos, ip_buf, sizeof(ip_buf))) {
-                aaaa_ip = ip_buf;
+                aaaa_by_name.try_emplace(owner, ip_buf);
             }
         }
 
         pos = rdata_end;
     }
 
-    if (saw_desklink && !parsed.peer_id.empty()) {
-        parsed.ip = !a_ip.empty() ? a_ip : aaaa_ip;
+    for (const auto& inst : desklink_instances) {
+        auto txt_it = txt_by_name.find(inst);
+        if (txt_it == txt_by_name.end() || txt_it->second.peer_id.empty()) {
+            continue;
+        }
+        const TxtInfo& txt = txt_it->second;
+
+        MdnsPeerRecord parsed{};
+        parsed.peer_id = txt.peer_id;
+        parsed.hostname = txt.hostname;
+        if (txt.has_bulk && txt.bulk_port != 0) {
+            parsed.bulk_port = txt.bulk_port;
+        }
+
+        std::string host_target;
+        auto srv_it = srv_by_name.find(inst);
+        if (srv_it != srv_by_name.end()) {
+            if (srv_it->second.port != 0) {
+                parsed.realtime_port = srv_it->second.port;
+            }
+            host_target = srv_it->second.target;
+        } else if (!txt.hostname.empty()) {
+            host_target = normalize_dns_name(txt.hostname + ".local");
+        }
+
+        if (txt.has_rt && txt.rt_port != 0) {
+            parsed.realtime_port = txt.rt_port;
+        }
+
+        if (!host_target.empty()) {
+            auto a_it = a_by_name.find(host_target);
+            if (a_it != a_by_name.end()) {
+                parsed.ip = a_it->second;
+            } else {
+                auto aaaa_it = aaaa_by_name.find(host_target);
+                if (aaaa_it != aaaa_by_name.end()) {
+                    parsed.ip = aaaa_it->second;
+                }
+            }
+        }
+
         out_records.push_back(std::move(parsed));
     }
     return true;
@@ -338,12 +494,24 @@ bool MdnsService::start(const MdnsPeerRecord& local_info, bool enable_ipv6, Mdns
         addr4.sin_addr.s_addr = INADDR_ANY;
         addr4.sin_port = htons(kMdnsPort);
         if (bind(s4, reinterpret_cast<const sockaddr*>(&addr4), sizeof(addr4)) == 0) {
-            ip_mreq mreq{};
-            inet_pton(AF_INET, "224.0.0.251", &mreq.imr_multiaddr);
-            mreq.imr_interface.s_addr = INADDR_ANY;
-            setsockopt(s4, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+            const auto ifaces = get_active_ipv4_ifaces();
+            if (ifaces.empty()) {
+                ip_mreq mreq{};
+                inet_pton(AF_INET, "224.0.0.251", &mreq.imr_multiaddr);
+                mreq.imr_interface.s_addr = INADDR_ANY;
+                setsockopt(s4, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+            } else {
+                for (const auto& if_addr : ifaces) {
+                    ip_mreq mreq{};
+                    inet_pton(AF_INET, "224.0.0.251", &mreq.imr_multiaddr);
+                    mreq.imr_interface = if_addr;
+                    setsockopt(s4, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+                }
+            }
             DWORD ttl = 255;
             setsockopt(s4, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+            BOOL loop4 = FALSE;
+            setsockopt(s4, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop4), sizeof(loop4));
             sock_v4_ = static_cast<uintptr_t>(s4);
         } else {
             closesocket(s4);
@@ -365,10 +533,24 @@ bool MdnsService::start(const MdnsPeerRecord& local_info, bool enable_ipv6, Mdns
             addr6.sin6_addr = in6addr_any;
             addr6.sin6_port = htons(kMdnsPort);
             if (bind(s6, reinterpret_cast<const sockaddr*>(&addr6), sizeof(addr6)) == 0) {
-                ipv6_mreq mreq6{};
-                inet_pton(AF_INET6, "ff02::fb", &mreq6.ipv6mr_multiaddr);
-                mreq6.ipv6mr_interface = 0;
-                setsockopt(s6, IPPROTO_IPV6, IPV6_JOIN_GROUP, reinterpret_cast<const char*>(&mreq6), sizeof(mreq6));
+                const auto ifindices = get_active_ipv6_ifindices();
+                if (ifindices.empty()) {
+                    ipv6_mreq mreq6{};
+                    inet_pton(AF_INET6, "ff02::fb", &mreq6.ipv6mr_multiaddr);
+                    mreq6.ipv6mr_interface = 0;
+                    setsockopt(s6, IPPROTO_IPV6, IPV6_JOIN_GROUP, reinterpret_cast<const char*>(&mreq6), sizeof(mreq6));
+                } else {
+                    for (ULONG ifidx : ifindices) {
+                        ipv6_mreq mreq6{};
+                        inet_pton(AF_INET6, "ff02::fb", &mreq6.ipv6mr_multiaddr);
+                        mreq6.ipv6mr_interface = ifidx;
+                        setsockopt(s6, IPPROTO_IPV6, IPV6_JOIN_GROUP, reinterpret_cast<const char*>(&mreq6), sizeof(mreq6));
+                    }
+                }
+                DWORD hops = 255;
+                setsockopt(s6, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, reinterpret_cast<const char*>(&hops), sizeof(hops));
+                BOOL loop6 = FALSE;
+                setsockopt(s6, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop6), sizeof(loop6));
                 sock_v6_ = static_cast<uintptr_t>(s6);
             } else {
                 closesocket(s6);
@@ -413,44 +595,86 @@ void MdnsService::send_announce() {
         rec = local_info_;
     }
     const auto v4 = get_local_ipv4_addresses();
-    const auto v6 = ipv6_enabled_ ? get_local_ipv6_addresses() : std::vector<std::string>{};
+    const auto v6 = ipv6_enabled_ ? get_local_ipv6_addresses(true) : std::vector<std::string>{};
     const auto pkt = build_announce_packet(rec, v4, v6);
 
     if (sock_v4_ != ~uintptr_t(0)) {
+        SOCKET s4 = static_cast<SOCKET>(sock_v4_);
         sockaddr_in dst{};
         dst.sin_family = AF_INET;
         dst.sin_port = htons(kMdnsPort);
         inet_pton(AF_INET, "224.0.0.251", &dst.sin_addr);
-        sendto(static_cast<SOCKET>(sock_v4_), reinterpret_cast<const char*>(pkt.data()),
-               static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        const auto ifaces = get_active_ipv4_ifaces();
+        if (ifaces.empty()) {
+            sendto(s4, reinterpret_cast<const char*>(pkt.data()),
+                   static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        } else {
+            for (const auto& if_addr : ifaces) {
+                setsockopt(s4, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&if_addr), sizeof(if_addr));
+                sendto(s4, reinterpret_cast<const char*>(pkt.data()),
+                       static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            }
+        }
     }
     if (sock_v6_ != ~uintptr_t(0)) {
+        SOCKET s6 = static_cast<SOCKET>(sock_v6_);
         sockaddr_in6 dst6{};
         dst6.sin6_family = AF_INET6;
         dst6.sin6_port = htons(kMdnsPort);
         inet_pton(AF_INET6, "ff02::fb", &dst6.sin6_addr);
-        sendto(static_cast<SOCKET>(sock_v6_), reinterpret_cast<const char*>(pkt.data()),
-               static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr*>(&dst6), sizeof(dst6));
+        const auto ifindices = get_active_ipv6_ifindices();
+        if (ifindices.empty()) {
+            sendto(s6, reinterpret_cast<const char*>(pkt.data()),
+                   static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr*>(&dst6), sizeof(dst6));
+        } else {
+            for (ULONG ifidx : ifindices) {
+                DWORD idx = static_cast<DWORD>(ifidx);
+                setsockopt(s6, IPPROTO_IPV6, IPV6_MULTICAST_IF, reinterpret_cast<const char*>(&idx), sizeof(idx));
+                sendto(s6, reinterpret_cast<const char*>(pkt.data()),
+                       static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr*>(&dst6), sizeof(dst6));
+            }
+        }
     }
 }
 
 void MdnsService::send_query() {
     const auto q = build_query_packet();
     if (sock_v4_ != ~uintptr_t(0)) {
+        SOCKET s4 = static_cast<SOCKET>(sock_v4_);
         sockaddr_in dst{};
         dst.sin_family = AF_INET;
         dst.sin_port = htons(kMdnsPort);
         inet_pton(AF_INET, "224.0.0.251", &dst.sin_addr);
-        sendto(static_cast<SOCKET>(sock_v4_), reinterpret_cast<const char*>(q.data()),
-               static_cast<int>(q.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        const auto ifaces = get_active_ipv4_ifaces();
+        if (ifaces.empty()) {
+            sendto(s4, reinterpret_cast<const char*>(q.data()),
+                   static_cast<int>(q.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        } else {
+            for (const auto& if_addr : ifaces) {
+                setsockopt(s4, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&if_addr), sizeof(if_addr));
+                sendto(s4, reinterpret_cast<const char*>(q.data()),
+                       static_cast<int>(q.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            }
+        }
     }
     if (sock_v6_ != ~uintptr_t(0)) {
+        SOCKET s6 = static_cast<SOCKET>(sock_v6_);
         sockaddr_in6 dst6{};
         dst6.sin6_family = AF_INET6;
         dst6.sin6_port = htons(kMdnsPort);
         inet_pton(AF_INET6, "ff02::fb", &dst6.sin6_addr);
-        sendto(static_cast<SOCKET>(sock_v6_), reinterpret_cast<const char*>(q.data()),
-               static_cast<int>(q.size()), 0, reinterpret_cast<const sockaddr*>(&dst6), sizeof(dst6));
+        const auto ifindices = get_active_ipv6_ifindices();
+        if (ifindices.empty()) {
+            sendto(s6, reinterpret_cast<const char*>(q.data()),
+                   static_cast<int>(q.size()), 0, reinterpret_cast<const sockaddr*>(&dst6), sizeof(dst6));
+        } else {
+            for (ULONG ifidx : ifindices) {
+                DWORD idx = static_cast<DWORD>(ifidx);
+                setsockopt(s6, IPPROTO_IPV6, IPV6_MULTICAST_IF, reinterpret_cast<const char*>(&idx), sizeof(idx));
+                sendto(s6, reinterpret_cast<const char*>(q.data()),
+                       static_cast<int>(q.size()), 0, reinterpret_cast<const sockaddr*>(&dst6), sizeof(dst6));
+            }
+        }
     }
 }
 
@@ -483,6 +707,13 @@ void MdnsService::run_loop() {
             if (rec.peer_id == local_id) continue;
             if (rec.ip.empty()) {
                 rec.ip = sockaddr_to_ip(reinterpret_cast<const sockaddr*>(&from));
+            } else if (from.ss_family == AF_INET6 && rec.ip.find('%') == std::string::npos) {
+                const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&from);
+                in6_addr parsed6{};
+                if (inet_pton(AF_INET6, rec.ip.c_str(), &parsed6) == 1 &&
+                    IN6_IS_ADDR_LINKLOCAL(&parsed6) && sin6->sin6_scope_id != 0) {
+                    rec.ip += "%" + std::to_string(sin6->sin6_scope_id);
+                }
             }
             if (on_peer_ && !rec.ip.empty()) {
                 on_peer_(rec);

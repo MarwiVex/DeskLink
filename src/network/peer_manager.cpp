@@ -26,15 +26,75 @@ std::vector<uint8_t> build_tofu_transcript(
     const std::vector<uint8_t>& client_ecdh_pub,
     const std::vector<uint8_t>& server_ecdh_pub,
     const PeerId& client_id,
-    const PeerId& server_id) {
-    std::vector<uint8_t> t;
+    const PeerId& server_id,
+    const std::string& client_hostname,
+    const std::string& server_hostname,
+    uint16_t client_rt_port,
+    uint16_t server_rt_port,
+    uint16_t client_bulk_port,
+    uint16_t server_bulk_port) {
+    ByteWriter w(512);
     const char hdr[] = "DLK_TOFU_V2";
-    t.insert(t.end(), hdr, hdr + sizeof(hdr) - 1);
-    t.insert(t.end(), client_ecdh_pub.begin(), client_ecdh_pub.end());
-    t.insert(t.end(), server_ecdh_pub.begin(), server_ecdh_pub.end());
-    t.insert(t.end(), client_id.begin(), client_id.end());
-    t.insert(t.end(), server_id.begin(), server_id.end());
-    return t;
+    w.write_bytes(hdr, sizeof(hdr) - 1);
+    w.write_blob(client_ecdh_pub);
+    w.write_blob(server_ecdh_pub);
+    w.write_string(client_id);
+    w.write_string(server_id);
+    w.write_string(client_hostname);
+    w.write_string(server_hostname);
+    w.write_u16(client_rt_port);
+    w.write_u16(server_rt_port);
+    w.write_u16(client_bulk_port);
+    w.write_u16(server_bulk_port);
+    return w.take();
+}
+
+std::array<uint8_t, kSha256Size> compute_bulk_challenge_mac(
+    const std::vector<uint8_t>& bulk_auth_key,
+    const uint8_t* challenge,
+    size_t challenge_len,
+    const PeerId& peer_id) {
+    std::vector<uint8_t> msg;
+    const char prefix[] = "DLK_BULK_CHAL_V2";
+    msg.reserve(sizeof(prefix) - 1 + challenge_len + peer_id.size());
+    msg.insert(msg.end(), prefix, prefix + sizeof(prefix) - 1);
+    if (challenge && challenge_len > 0) {
+        msg.insert(msg.end(), challenge, challenge + challenge_len);
+    }
+    msg.insert(msg.end(), peer_id.begin(), peer_id.end());
+    return CryptoEngine::hmac_sha256(
+        bulk_auth_key.data(), bulk_auth_key.size(),
+        msg.data(), msg.size());
+}
+
+std::vector<std::string> resolve_canonical_ips(const std::string& host_or_ip) {
+    std::vector<std::string> out;
+    if (host_or_ip.empty()) return out;
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host_or_ip.c_str(), nullptr, &hints, &res) == 0 && res) {
+        for (const addrinfo* p = res; p != nullptr; p = p->ai_next) {
+            std::string ip = sockaddr_to_ip(p->ai_addr);
+            if (!ip.empty() && std::find(out.begin(), out.end(), ip) == out.end()) {
+                out.push_back(std::move(ip));
+            }
+        }
+        freeaddrinfo(res);
+    }
+    if (std::find(out.begin(), out.end(), host_or_ip) == out.end()) {
+        out.push_back(host_or_ip);
+    }
+    return out;
+}
+
+void close_socket_handle(uintptr_t s) {
+    if (s != ~uintptr_t(0)) {
+        shutdown(static_cast<SOCKET>(s), SD_BOTH);
+        closesocket(static_cast<SOCKET>(s));
+    }
 }
 
 std::string build_identity_salt(
@@ -57,7 +117,8 @@ struct PeerManager::PeerSession {
 
     PeerCipher realtime_cipher;
     PeerCipher bulk_cipher;
-    std::vector<uint8_t> bulk_auth_secret;
+    std::mutex bulk_auth_mutex;
+    std::vector<uint8_t> bulk_auth_key;
 
     std::atomic<uint64_t> ctrl_tx_seq{1};
     std::atomic<uint64_t> udp_tx_seq{1};
@@ -76,7 +137,7 @@ struct PeerManager::PeerSession {
 
     PeerTelemetry telemetry;
     uint64_t last_connect_attempt_us = 0;
-    uint64_t last_seen_us = 0;
+    std::atomic<uint64_t> last_seen_us{0};
     uint32_t next_ping_id = 1;
     std::mutex ping_mutex;
     std::map<uint32_t, uint64_t> pending_pings;
@@ -152,33 +213,13 @@ bool PeerManager::start(const NetworkSettings& settings,
         return false;
     }
 
-    running_ = true;
+    running_.store(true, std::memory_order_release);
     ctrl_accept_thread_ = std::thread(&PeerManager::accept_control_loop, this);
     bulk_accept_thread_ = std::thread(&PeerManager::accept_bulk_loop, this);
     udp_thread_ = std::thread(&PeerManager::udp_recv_loop, this);
     maint_thread_ = std::thread(&PeerManager::maintenance_loop, this);
 
-    if (settings_.auto_discovery) {
-        DiscoveryBeaconMsg beacon;
-        beacon.peer_id = settings_.local_peer_id;
-        beacon.hostname = settings_.hostname;
-        beacon.realtime_port = settings_.realtime_port;
-        beacon.bulk_port = settings_.bulk_port;
-        beacon.has_mac = has_local_mac_;
-        beacon.mac = local_mac_;
-        beacon.monitors = local_monitors_;
-        discovery_.start(settings_.discovery_port, beacon,
-                         [this](const DiscoveredPeer& dp) { on_discovered_peer(dp); });
-    }
-
-    if (settings_.mdns_enabled) {
-        MdnsPeerRecord rec;
-        rec.peer_id = settings_.local_peer_id;
-        rec.hostname = settings_.hostname;
-        rec.realtime_port = settings_.realtime_port;
-        rec.bulk_port = settings_.bulk_port;
-        mdns_.start(rec, settings_.ipv6_enabled, [this](const MdnsPeerRecord& r) { on_mdns_peer(r); });
-    }
+    start_discovery_and_mdns();
 
     log_info("PeerManager started (Dual-Stack IPv6=" + std::string(settings_.ipv6_enabled ? "ON" : "OFF") +
              ", RT=" + std::to_string(settings_.realtime_port) +
@@ -186,77 +227,144 @@ bool PeerManager::start(const NetworkSettings& settings,
     return true;
 }
 
+void PeerManager::start_discovery_and_mdns() {
+    NetworkSettings cfg;
+    std::vector<MonitorRect> mons;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        cfg = settings_;
+        mons = local_monitors_;
+    }
+
+    if (cfg.auto_discovery) {
+        DiscoveryBeaconMsg beacon;
+        beacon.peer_id = cfg.local_peer_id;
+        beacon.hostname = cfg.hostname;
+        beacon.realtime_port = cfg.realtime_port;
+        beacon.bulk_port = cfg.bulk_port;
+        beacon.has_mac = has_local_mac_;
+        beacon.mac = local_mac_;
+        beacon.monitors = mons;
+        discovery_.start(cfg.discovery_port, beacon,
+                         [this](const DiscoveredPeer& dp) { on_discovered_peer(dp); });
+    }
+
+    if (cfg.mdns_enabled) {
+        MdnsPeerRecord rec;
+        rec.peer_id = cfg.local_peer_id;
+        rec.hostname = cfg.hostname;
+        rec.realtime_port = cfg.realtime_port;
+        rec.bulk_port = cfg.bulk_port;
+        mdns_.start(rec, cfg.ipv6_enabled, [this](const MdnsPeerRecord& r) { on_mdns_peer(r); });
+    }
+}
+
+void PeerManager::spawn_worker(std::function<void()> fn) {
+    if (!running_.load(std::memory_order_acquire)) return;
+    active_workers_.fetch_add(1, std::memory_order_acq_rel);
+    if (!running_.load(std::memory_order_acquire)) {
+        active_workers_.fetch_sub(1, std::memory_order_acq_rel);
+        return;
+    }
+    std::thread([this, task = std::move(fn)]() mutable {
+        struct WorkerDecrement {
+            std::atomic<int>& counter;
+            ~WorkerDecrement() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+        } guard{active_workers_};
+        task();
+    }).detach();
+}
+
 void PeerManager::stop() {
-    running_ = false;
+    running_.store(false, std::memory_order_release);
     discovery_.stop();
     mdns_.stop();
     close_sockets();
 
+    std::vector<std::shared_ptr<PeerSession>> all_sessions;
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
+        all_sessions.reserve(sessions_.size());
         for (auto& [id, sess] : sessions_) {
-            {
-                std::lock_guard<std::mutex> sl(sess->ctrl_sock_mutex);
-                if (sess->ctrl_sock != ~uintptr_t(0)) {
-                    shutdown(static_cast<SOCKET>(sess->ctrl_sock), SD_BOTH);
-                    closesocket(static_cast<SOCKET>(sess->ctrl_sock));
-                    sess->ctrl_sock = ~uintptr_t(0);
-                }
-            }
-            {
-                std::lock_guard<std::mutex> bl(sess->bulk_sock_mutex);
-                if (sess->bulk_sock != ~uintptr_t(0)) {
-                    shutdown(static_cast<SOCKET>(sess->bulk_sock), SD_BOTH);
-                    closesocket(static_cast<SOCKET>(sess->bulk_sock));
-                    sess->bulk_sock = ~uintptr_t(0);
-                }
-            }
             sess->info.state = PeerConnectionState::Disconnected;
+            all_sessions.push_back(sess);
         }
+    }
+
+    // Close session sockets outside sessions_mutex_ and sock mutexes to avoid lock inversion
+    for (auto& sess : all_sessions) {
+        uintptr_t cs = ~uintptr_t(0);
+        {
+            std::lock_guard<std::mutex> sl(sess->ctrl_sock_mutex);
+            cs = sess->ctrl_sock;
+            sess->ctrl_sock = ~uintptr_t(0);
+        }
+        close_socket_handle(cs);
+
+        uintptr_t bs = ~uintptr_t(0);
+        {
+            std::lock_guard<std::mutex> bl(sess->bulk_sock_mutex);
+            bs = sess->bulk_sock;
+            sess->bulk_sock = ~uintptr_t(0);
+        }
+        close_socket_handle(bs);
     }
 
     if (ctrl_accept_thread_.joinable()) ctrl_accept_thread_.join();
     if (bulk_accept_thread_.joinable()) bulk_accept_thread_.join();
     if (udp_thread_.joinable()) udp_thread_.join();
     if (maint_thread_.joinable()) maint_thread_.join();
+
+    while (active_workers_.load(std::memory_order_acquire) > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 }
 
 void PeerManager::reset_network() {
-    if (!running_) return;
+    if (!running_.load(std::memory_order_acquire)) return;
     log_info("PeerManager: resetting network sockets & reconnect backoff after power/IP change");
 
+    std::vector<std::shared_ptr<PeerSession>> all_sessions;
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
         for (auto& [k, mb] : manual_backoff_) {
             mb.backoff_sec = 1;
             mb.next_retry_us = 0;
         }
+        all_sessions.reserve(sessions_.size());
         for (auto& [id, sess] : sessions_) {
-            {
-                std::lock_guard<std::mutex> sl(sess->ctrl_sock_mutex);
-                if (sess->ctrl_sock != ~uintptr_t(0)) {
-                    shutdown(static_cast<SOCKET>(sess->ctrl_sock), SD_BOTH);
-                    closesocket(static_cast<SOCKET>(sess->ctrl_sock));
-                    sess->ctrl_sock = ~uintptr_t(0);
-                }
-            }
-            {
-                std::lock_guard<std::mutex> bl(sess->bulk_sock_mutex);
-                if (sess->bulk_sock != ~uintptr_t(0)) {
-                    shutdown(static_cast<SOCKET>(sess->bulk_sock), SD_BOTH);
-                    closesocket(static_cast<SOCKET>(sess->bulk_sock));
-                    sess->bulk_sock = ~uintptr_t(0);
-                }
-            }
             sess->info.state = PeerConnectionState::Disconnected;
+            all_sessions.push_back(sess);
         }
     }
 
-    // Rebind UDP socket cleanly; acceptors continue on listeners or rebind if needed
+    for (auto& sess : all_sessions) {
+        uintptr_t cs = ~uintptr_t(0);
+        {
+            std::lock_guard<std::mutex> sl(sess->ctrl_sock_mutex);
+            cs = sess->ctrl_sock;
+            sess->ctrl_sock = ~uintptr_t(0);
+        }
+        close_socket_handle(cs);
+
+        uintptr_t bs = ~uintptr_t(0);
+        {
+            std::lock_guard<std::mutex> bl(sess->bulk_sock_mutex);
+            bs = sess->bulk_sock;
+            sess->bulk_sock = ~uintptr_t(0);
+        }
+        close_socket_handle(bs);
+    }
+
+    discovery_.stop();
+    mdns_.stop();
+
+    // Rebind UDP socket cleanly; acceptors continue on wildcard listeners
     {
         std::lock_guard<std::mutex> sl(sock_lifecycle_mutex_);
         if (udp_sock_ != ~uintptr_t(0)) {
             closesocket(static_cast<SOCKET>(udp_sock_));
+            udp_sock_ = ~uintptr_t(0);
         }
         NetworkSettings cfg;
         {
@@ -266,15 +374,17 @@ void PeerManager::reset_network() {
         udp_sock_ = create_dualstack_udp_socket(cfg.realtime_port, cfg.dscp_qos, cfg.ipv6_enabled);
     }
 
+    start_discovery_and_mdns();
+
     NetworkSettings cfg;
     {
         std::lock_guard<std::mutex> cl(config_mutex_);
         cfg = settings_;
     }
     for (const auto& mp : cfg.manual_peers) {
-        std::thread([this, ip = mp.ip, port = mp.port]() {
+        spawn_worker([this, ip = mp.ip, port = mp.port]() {
             connect_manual_peer(ip, port);
-        }).detach();
+        });
     }
 }
 
@@ -331,9 +441,14 @@ std::shared_ptr<PeerManager::PeerSession> PeerManager::find_session_by_tag(uint6
 }
 
 void PeerManager::notify_state(const std::shared_ptr<PeerSession>& sess) {
-    if (on_peer_state_) {
-        on_peer_state_(sess->info.id, sess->info);
+    if (!on_peer_state_) return;
+    PeerRuntimeInfo copy;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        copy = sess->info;
+        copy.telemetry = sess->telemetry.snapshot();
     }
+    on_peer_state_(copy.id, copy);
 }
 
 void PeerManager::on_discovered_peer(const DiscoveredPeer& dp) {
@@ -358,7 +473,7 @@ void PeerManager::on_discovered_peer(const DiscoveredPeer& dp) {
         if (!dp.monitors.empty()) {
             sess->info.monitors = dp.monitors;
         }
-        sess->last_seen_us = qpc_now_us();
+        sess->last_seen_us.store(qpc_now_us(), std::memory_order_relaxed);
 
         if (sess->info.state == PeerConnectionState::Disconnected && cfg.local_peer_id < dp.peer_id) {
             const uint64_t now = qpc_now_us();
@@ -380,9 +495,9 @@ void PeerManager::on_discovered_peer(const DiscoveredPeer& dp) {
     }
 
     if (need_connect) {
-        std::thread([this, ip = dp.ip, port = dp.realtime_port]() {
+        spawn_worker([this, ip = dp.ip, port = dp.realtime_port]() {
             connect_manual_peer(ip, port);
-        }).detach();
+        });
     }
 }
 
@@ -398,19 +513,34 @@ void PeerManager::on_mdns_peer(const MdnsPeerRecord& rec) {
 
 void PeerManager::connect_manual_peer(const std::string& ip, uint16_t realtime_port) {
     ensure_winsock();
-    if (!running_) return;
+    if (!running_.load(std::memory_order_acquire)) return;
 
     const uintptr_t s = connect_tcp_endpoint(ip, realtime_port);
     if (s == ~uintptr_t(0)) {
         return;
     }
+    if (!running_.load(std::memory_order_acquire)) {
+        close_socket_handle(s);
+        return;
+    }
 
-    std::thread(&PeerManager::handle_control_connection, this,
-                s, ip, true, realtime_port).detach();
+    std::string canonical_ip = ip;
+    sockaddr_storage peer_ss{};
+    int peer_len = sizeof(peer_ss);
+    if (getpeername(static_cast<SOCKET>(s), reinterpret_cast<sockaddr*>(&peer_ss), &peer_len) == 0) {
+        std::string resolved = sockaddr_to_ip(reinterpret_cast<const sockaddr*>(&peer_ss));
+        if (!resolved.empty()) {
+            canonical_ip = std::move(resolved);
+        }
+    }
+
+    spawn_worker([this, s, canonical_ip, realtime_port]() {
+        handle_control_connection(s, canonical_ip, true, realtime_port);
+    });
 }
 
 void PeerManager::accept_control_loop() {
-    while (running_) {
+    while (running_.load(std::memory_order_acquire)) {
         SOCKET ls = INVALID_SOCKET;
         {
             std::lock_guard<std::mutex> lock(sock_lifecycle_mutex_);
@@ -424,19 +554,24 @@ void PeerManager::accept_control_loop() {
         int flen = sizeof(from);
         SOCKET client = accept(ls, reinterpret_cast<sockaddr*>(&from), &flen);
         if (client == INVALID_SOCKET) {
-            if (!running_) break;
+            if (!running_.load(std::memory_order_acquire)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
+        if (!running_.load(std::memory_order_acquire)) {
+            closesocket(client);
+            break;
+        }
         const std::string ip_str = sockaddr_to_ip(reinterpret_cast<const sockaddr*>(&from));
         configure_tcp_low_latency(static_cast<uintptr_t>(client), true);
-        std::thread(&PeerManager::handle_control_connection, this,
-                    static_cast<uintptr_t>(client), ip_str, false, static_cast<uint16_t>(0)).detach();
+        spawn_worker([this, client_sock = static_cast<uintptr_t>(client), ip_str]() {
+            handle_control_connection(client_sock, ip_str, false, static_cast<uint16_t>(0));
+        });
     }
 }
 
 void PeerManager::accept_bulk_loop() {
-    while (running_) {
+    while (running_.load(std::memory_order_acquire)) {
         SOCKET ls = INVALID_SOCKET;
         {
             std::lock_guard<std::mutex> lock(sock_lifecycle_mutex_);
@@ -450,21 +585,29 @@ void PeerManager::accept_bulk_loop() {
         int flen = sizeof(from);
         SOCKET client = accept(ls, reinterpret_cast<sockaddr*>(&from), &flen);
         if (client == INVALID_SOCKET) {
-            if (!running_) break;
+            if (!running_.load(std::memory_order_acquire)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
+        if (!running_.load(std::memory_order_acquire)) {
+            closesocket(client);
+            break;
+        }
         const std::string ip_str = sockaddr_to_ip(reinterpret_cast<const sockaddr*>(&from));
-        std::thread(&PeerManager::handle_bulk_connection, this,
-                    static_cast<uintptr_t>(client), ip_str, false, PeerId{}).detach();
+        configure_tcp_low_latency(static_cast<uintptr_t>(client), false);
+        spawn_worker([this, client_sock = static_cast<uintptr_t>(client), ip_str]() {
+            handle_bulk_connection(client_sock, ip_str, false, PeerId{});
+        });
     }
 }
 
 void PeerManager::handle_control_connection(uintptr_t sock, const std::string& remote_ip,
                                             bool outbound, uint16_t /*target_port*/) {
     auto close_and_exit = [&]() {
-        closesocket(static_cast<SOCKET>(sock));
+        close_socket_handle(sock);
     };
+
+    set_tcp_recv_timeout(sock, 5000);
 
     NetworkSettings cfg_copy;
     std::vector<MonitorRect> mons_copy;
@@ -526,8 +669,16 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
     const auto& server_pub = outbound ? remote_hello.ecdh_public_blob : local_pub;
     const auto& client_id = outbound ? cfg_copy.local_peer_id : remote_hello.peer_id;
     const auto& server_id = outbound ? remote_hello.peer_id : cfg_copy.local_peer_id;
+    const auto& client_host = outbound ? cfg_copy.hostname : remote_hello.hostname;
+    const auto& server_host = outbound ? remote_hello.hostname : cfg_copy.hostname;
+    const uint16_t client_rt = outbound ? cfg_copy.realtime_port : remote_hello.realtime_port;
+    const uint16_t server_rt = outbound ? remote_hello.realtime_port : cfg_copy.realtime_port;
+    const uint16_t client_bulk = outbound ? cfg_copy.bulk_port : remote_hello.bulk_port;
+    const uint16_t server_bulk = outbound ? remote_hello.bulk_port : cfg_copy.bulk_port;
 
-    const auto transcript = build_tofu_transcript(client_pub, server_pub, client_id, server_id);
+    const auto transcript = build_tofu_transcript(
+        client_pub, server_pub, client_id, server_id,
+        client_host, server_host, client_rt, server_rt, client_bulk, server_bulk);
     std::vector<uint8_t> local_sig;
     identity_store_->sign_transcript(transcript.data(), transcript.size(), local_sig);
 
@@ -564,11 +715,13 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
         remote_hello.peer_id, remote_hello.identity_public_blob);
     const bool sig_ok = CryptoEngine::ecdsa_verify(
         remote_hello.identity_public_blob, transcript.data(), transcript.size(), remote_verify.ecdsa_signature);
-    const bool pin_ok = remote_verify.has_pin_proof &&
+    const bool pin_ok = !cfg_copy.pairing_pin.empty() &&
+        remote_verify.has_pin_proof &&
         CryptoEngine::constant_time_equal(remote_verify.pin_proof.data(), expected_remote_proof.data(), 32);
 
     bool auth_ok = false;
-    bool key_mismatch = (tofu == TofuCheckResult::KeyMismatch);
+    bool should_trust_new_peer = false;
+    const bool key_mismatch = (tofu == TofuCheckResult::KeyMismatch);
     std::string fail_reason = "Authentication failed";
 
     if (key_mismatch) {
@@ -578,10 +731,15 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
     } else if (tofu == TofuCheckResult::TrustedMatch) {
         auth_ok = true; // Already trusted via TOFU: skip PIN check
     } else {
-        // UnknownPeer: verify PIN on first pair (if required) and persist trust
-        if (!cfg_copy.tofu_require_pin_first_pair || pin_ok) {
+        // UnknownPeer: verify non-empty PIN on first pair (if required)
+        if (!cfg_copy.tofu_require_pin_first_pair) {
             auth_ok = true;
-            identity_store_->trust_peer(remote_hello.peer_id, remote_hello.hostname, remote_hello.identity_public_blob);
+            should_trust_new_peer = true;
+        } else if (cfg_copy.pairing_pin.empty()) {
+            fail_reason = "Empty pairing PIN rejected when TOFU PIN is required";
+        } else if (pin_ok) {
+            auth_ok = true;
+            should_trust_new_peer = true;
         } else {
             fail_reason = "Invalid pairing PIN on first TOFU handshake";
         }
@@ -591,7 +749,10 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
     res.accepted = auth_ok;
     res.key_mismatch = key_mismatch;
     res.reason = auth_ok ? "OK" : fail_reason;
-    send_tcp_frame(sock, serialize(res));
+    if (!send_tcp_frame(sock, serialize(res))) {
+        close_and_exit();
+        return;
+    }
 
     HandshakeResultMsg remote_res;
     if (!recv_tcp_frame(sock, frame, 4096) ||
@@ -601,18 +762,26 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
     }
 
     auto sess = get_or_create_session(remote_hello.peer_id);
-    if (!auth_ok || !remote_res.accepted) {
-        sess->info.hostname = remote_hello.hostname;
-        sess->info.ip = remote_ip;
-        sess->info.identity_fingerprint = CryptoEngine::format_fingerprint(remote_hello.identity_public_blob);
-        sess->info.state = (key_mismatch || remote_res.key_mismatch)
-            ? PeerConnectionState::KeyMismatch
-            : PeerConnectionState::AuthFailed;
+    if (!auth_ok || !remote_res.accepted || remote_res.key_mismatch) {
+        {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            sess->info.hostname = remote_hello.hostname;
+            sess->info.ip = remote_ip;
+            sess->info.identity_fingerprint = CryptoEngine::format_fingerprint(remote_hello.identity_public_blob);
+            sess->info.state = (key_mismatch || remote_res.key_mismatch)
+                ? PeerConnectionState::KeyMismatch
+                : PeerConnectionState::AuthFailed;
+        }
         notify_state(sess);
         log_warn("Handshake rejected for " + remote_hello.hostname + ": " +
                  (auth_ok ? remote_res.reason : fail_reason));
         close_and_exit();
         return;
+    }
+
+    // Persist TOFU trust ONLY AFTER mutual acceptance without key mismatch
+    if (should_trust_new_peer) {
+        identity_store_->trust_peer(remote_hello.peer_id, remote_hello.hostname, remote_hello.identity_public_blob);
     }
 
     const std::string id_salt = build_identity_salt(
@@ -624,22 +793,33 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
     const SessionKeys bulk_keys = CryptoEngine::derive_session_keys(
         shared_secret, id_salt + ":BULK", cfg_copy.local_peer_id, remote_hello.peer_id);
 
-    if (!sess->realtime_cipher.init(rt_keys) || !sess->bulk_cipher.init(bulk_keys)) {
+    const char bulk_info[] = "DLK_BULK_AUTH_V2";
+    std::vector<uint8_t> derived_bulk_auth = CryptoEngine::hkdf_sha256(
+        shared_secret.data(), shared_secret.size(),
+        reinterpret_cast<const uint8_t*>(id_salt.data()), id_salt.size(),
+        reinterpret_cast<const uint8_t*>(bulk_info), sizeof(bulk_info) - 1,
+        kSha256Size);
+
+    if (!sess->realtime_cipher.init(rt_keys) || !sess->bulk_cipher.init(bulk_keys) ||
+        derived_bulk_auth.size() != kSha256Size) {
         close_and_exit();
         return;
     }
-    sess->bulk_auth_secret = shared_secret;
+    {
+        std::lock_guard<std::mutex> bal(sess->bulk_auth_mutex);
+        sess->bulk_auth_key = std::move(derived_bulk_auth);
+    }
     sess->ctrl_tx_seq = 1;
     sess->udp_tx_seq = 1;
     sess->bulk_tx_seq = 1;
 
+    uintptr_t old_ctrl_sock = ~uintptr_t(0);
     {
         std::lock_guard<std::mutex> sl(sess->ctrl_sock_mutex);
-        if (sess->ctrl_sock != ~uintptr_t(0)) {
-            closesocket(static_cast<SOCKET>(sess->ctrl_sock));
-        }
+        old_ctrl_sock = sess->ctrl_sock;
         sess->ctrl_sock = sock;
     }
+    close_socket_handle(old_ctrl_sock);
 
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
@@ -655,7 +835,7 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
         sess->info.trusted_by_tofu = true;
         sess->info.identity_fingerprint = CryptoEngine::format_fingerprint(remote_hello.identity_public_blob);
         sess->info.state = PeerConnectionState::Connected;
-        sess->last_seen_us = qpc_now_us();
+        sess->last_seen_us.store(qpc_now_us(), std::memory_order_relaxed);
 
         // Reset backoff for this peer IP
         const std::string bkey = remote_ip + ":" + std::to_string(remote_hello.realtime_port);
@@ -674,25 +854,54 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
              " (" + remote_ip + ", FP=" + sess->info.identity_fingerprint + ")");
     notify_state(sess);
 
+    set_tcp_recv_timeout(sock, 0);
+
     if (outbound) {
-        std::thread(&PeerManager::connect_bulk_outbound, this, sess).detach();
+        spawn_worker([this, sess]() {
+            connect_bulk_outbound(sess);
+        });
     }
 
     reader_control_loop(sess, sock);
 }
 
 void PeerManager::connect_bulk_outbound(std::shared_ptr<PeerSession> sess) {
-    if (!running_) return;
-    const uintptr_t bs = connect_tcp_endpoint(sess->info.ip, sess->info.bulk_port);
+    if (!running_.load(std::memory_order_acquire) || !sess) return;
+
+    std::string ip;
+    uint16_t bulk_port = 0;
+    PeerId peer_id;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        ip = sess->info.ip;
+        bulk_port = sess->info.bulk_port;
+        peer_id = sess->info.id;
+    }
+    if (ip.empty() || bulk_port == 0 || peer_id.empty()) return;
+
+    uintptr_t bs = ~uintptr_t(0);
+    for (int attempt = 0; attempt < 3 && running_.load(std::memory_order_acquire); ++attempt) {
+        bs = connect_tcp_endpoint(ip, bulk_port);
+        if (bs != ~uintptr_t(0)) break;
+        if (attempt < 2) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
     if (bs == ~uintptr_t(0)) return;
-    handle_bulk_connection(bs, sess->info.ip, true, sess->info.id);
+    if (!running_.load(std::memory_order_acquire)) {
+        close_socket_handle(bs);
+        return;
+    }
+    handle_bulk_connection(bs, ip, true, peer_id);
 }
 
 void PeerManager::handle_bulk_connection(uintptr_t sock, const std::string& /*remote_ip*/,
                                          bool outbound, const PeerId& known_peer_id) {
     auto close_bulk = [&]() {
-        closesocket(static_cast<SOCKET>(sock));
+        close_socket_handle(sock);
     };
+
+    set_tcp_recv_timeout(sock, 5000);
 
     std::string local_id;
     {
@@ -703,17 +912,44 @@ void PeerManager::handle_bulk_connection(uintptr_t sock, const std::string& /*re
     std::shared_ptr<PeerSession> sess;
     if (outbound) {
         sess = get_or_create_session(known_peer_id);
+
+        std::vector<uint8_t> challenge;
+        if (!recv_tcp_frame(sock, challenge, 256) || challenge.size() != 16) {
+            close_bulk();
+            return;
+        }
+
+        std::vector<uint8_t> auth_key;
+        {
+            std::lock_guard<std::mutex> bal(sess->bulk_auth_mutex);
+            auth_key = sess->bulk_auth_key;
+        }
+        if (auth_key.empty()) {
+            close_bulk();
+            return;
+        }
+
         HandshakeVerifyMsg auth;
         auth.peer_id = local_id;
         auth.has_pin_proof = true;
-        auth.pin_proof = CryptoEngine::hmac_sha256(
-            sess->bulk_auth_secret.data(), sess->bulk_auth_secret.size(),
-            reinterpret_cast<const uint8_t*>(local_id.data()), local_id.size());
+        auth.pin_proof = compute_bulk_challenge_mac(
+            auth_key, challenge.data(), challenge.size(), local_id);
         if (!send_tcp_frame(sock, serialize(auth))) {
             close_bulk();
             return;
         }
     } else {
+        std::array<uint8_t, 16> challenge{};
+        if (!CryptoEngine::random_bytes(challenge.data(), challenge.size())) {
+            close_bulk();
+            return;
+        }
+        const std::vector<uint8_t> chal_frame(challenge.begin(), challenge.end());
+        if (!send_tcp_frame(sock, chal_frame)) {
+            close_bulk();
+            return;
+        }
+
         std::vector<uint8_t> frame;
         HandshakeVerifyMsg auth;
         if (!recv_tcp_frame(sock, frame, 4096) ||
@@ -730,22 +966,33 @@ void PeerManager::handle_bulk_connection(uintptr_t sock, const std::string& /*re
             }
             sess = it->second;
         }
-        const auto expected = CryptoEngine::hmac_sha256(
-            sess->bulk_auth_secret.data(), sess->bulk_auth_secret.size(),
-            reinterpret_cast<const uint8_t*>(auth.peer_id.data()), auth.peer_id.size());
+
+        std::vector<uint8_t> auth_key;
+        {
+            std::lock_guard<std::mutex> bal(sess->bulk_auth_mutex);
+            auth_key = sess->bulk_auth_key;
+        }
+        if (auth_key.empty() || !auth.has_pin_proof) {
+            close_bulk();
+            return;
+        }
+        const auto expected = compute_bulk_challenge_mac(
+            auth_key, challenge.data(), challenge.size(), auth.peer_id);
         if (!CryptoEngine::constant_time_equal(auth.pin_proof.data(), expected.data(), 32)) {
             close_bulk();
             return;
         }
     }
 
+    set_tcp_recv_timeout(sock, 0);
+
+    uintptr_t old_bulk_sock = ~uintptr_t(0);
     {
         std::lock_guard<std::mutex> bl(sess->bulk_sock_mutex);
-        if (sess->bulk_sock != ~uintptr_t(0)) {
-            closesocket(static_cast<SOCKET>(sess->bulk_sock));
-        }
+        old_bulk_sock = sess->bulk_sock;
         sess->bulk_sock = sock;
     }
+    close_socket_handle(old_bulk_sock);
 
     reader_bulk_loop(sess, sock);
 }
@@ -754,37 +1001,52 @@ void PeerManager::reader_control_loop(std::shared_ptr<PeerSession> sess, uintptr
     std::vector<uint8_t> enc_frame;
     std::vector<uint8_t> plain_frame;
     const uint8_t aad = 0x02;
+    PeerId peer_id;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        peer_id = sess->info.id;
+    }
 
-    while (running_) {
+    while (running_.load(std::memory_order_acquire)) {
         if (!recv_tcp_frame(sock, enc_frame, 4 * 1024 * 1024)) {
             break;
         }
         uint64_t seq = 0;
         if (!sess->realtime_cipher.decrypt(enc_frame.data(), enc_frame.size(), &aad, 1, false, seq, plain_frame)) {
-            continue;
+            log_warn("Control TCP AEAD decrypt failed for peer " + peer_id + "; disconnecting");
+            break;
         }
         sess->telemetry.record_rx_bytes(enc_frame.size());
-        sess->last_seen_us = qpc_now_us();
+        sess->last_seen_us.store(qpc_now_us(), std::memory_order_relaxed);
 
         bool ok = false;
         const MsgType mt = peek_msg_type(plain_frame, ok);
         if (ok && on_control_) {
-            on_control_(sess->info.id, mt, plain_frame);
+            on_control_(peer_id, mt, plain_frame);
         }
     }
 
-    bool state_changed = false;
+    bool cleared = false;
     {
         std::lock_guard<std::mutex> sl(sess->ctrl_sock_mutex);
         if (sess->ctrl_sock == sock) {
-            closesocket(static_cast<SOCKET>(sock));
             sess->ctrl_sock = ~uintptr_t(0);
-            sess->info.state = PeerConnectionState::Disconnected;
-            state_changed = true;
+            cleared = true;
         }
     }
-    if (state_changed) {
-        notify_state(sess);
+    if (cleared) {
+        close_socket_handle(sock);
+        bool state_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            if (sess->info.state != PeerConnectionState::Disconnected) {
+                sess->info.state = PeerConnectionState::Disconnected;
+                state_changed = true;
+            }
+        }
+        if (state_changed) {
+            notify_state(sess);
+        }
     }
 }
 
@@ -792,27 +1054,39 @@ void PeerManager::reader_bulk_loop(std::shared_ptr<PeerSession> sess, uintptr_t 
     std::vector<uint8_t> enc_frame;
     std::vector<uint8_t> plain_frame;
     const uint8_t aad = 0x03;
+    PeerId peer_id;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        peer_id = sess->info.id;
+    }
 
-    while (running_) {
+    while (running_.load(std::memory_order_acquire)) {
         if (!recv_tcp_frame(sock, enc_frame, 64 * 1024 * 1024)) {
             break;
         }
         uint64_t seq = 0;
         if (!sess->bulk_cipher.decrypt(enc_frame.data(), enc_frame.size(), &aad, 1, false, seq, plain_frame)) {
-            continue;
+            log_warn("Bulk TCP AEAD decrypt failed for peer " + peer_id + "; closing bulk channel");
+            break;
         }
         sess->telemetry.record_rx_bytes(enc_frame.size());
         bool ok = false;
         const MsgType mt = peek_msg_type(plain_frame, ok);
         if (ok && on_bulk_) {
-            on_bulk_(sess->info.id, mt, plain_frame);
+            on_bulk_(peer_id, mt, plain_frame);
         }
     }
 
-    std::lock_guard<std::mutex> bl(sess->bulk_sock_mutex);
-    if (sess->bulk_sock == sock) {
-        closesocket(static_cast<SOCKET>(sock));
-        sess->bulk_sock = ~uintptr_t(0);
+    bool cleared = false;
+    {
+        std::lock_guard<std::mutex> bl(sess->bulk_sock_mutex);
+        if (sess->bulk_sock == sock) {
+            sess->bulk_sock = ~uintptr_t(0);
+            cleared = true;
+        }
+    }
+    if (cleared) {
+        close_socket_handle(sock);
     }
 }
 
@@ -820,7 +1094,7 @@ void PeerManager::udp_recv_loop() {
     uint8_t buf[65536];
     std::vector<uint8_t> plain;
 
-    while (running_) {
+    while (running_.load(std::memory_order_acquire)) {
         SOCKET s = INVALID_SOCKET;
         {
             std::lock_guard<std::mutex> lock(sock_lifecycle_mutex_);
@@ -849,7 +1123,7 @@ void PeerManager::udp_recv_loop() {
         }
 
         const uint64_t now_us = qpc_now_us();
-        sess->last_seen_us = now_us;
+        sess->last_seen_us.store(now_us, std::memory_order_relaxed);
 
         {
             std::lock_guard<std::mutex> ul(sess->udp_addr_mutex);
@@ -893,12 +1167,23 @@ void PeerManager::udp_recv_loop() {
         if (mt == MsgType::MouseMoveAbs) {
             MouseMoveAbsMsg m;
             if (deserialize(plain.data(), plain.size(), m)) {
-                sess->telemetry.record_udp_arrival(m.seq, m.timestamp_us, now_us, static_cast<size_t>(n));
+                sess->telemetry.record_udp_arrival(
+                    UdpStreamKind::Mouse, m.seq, m.timestamp_us, now_us, static_cast<size_t>(n));
+            }
+        } else if (mt == MsgType::MouseMoveRel) {
+            MouseMoveRelMsg m;
+            if (deserialize(plain.data(), plain.size(), m)) {
+                sess->telemetry.record_udp_arrival(
+                    UdpStreamKind::Mouse, m.seq, m.timestamp_us, now_us, static_cast<size_t>(n));
             }
         } else if (mt == MsgType::AudioFrame) {
             AudioFrameMsg a;
             if (deserialize(plain.data(), plain.size(), a)) {
-                sess->telemetry.record_udp_arrival(a.seq, a.timestamp_us, now_us, static_cast<size_t>(n));
+                const UdpStreamKind kind = (a.stream_id == 1)
+                    ? UdpStreamKind::AudioMic
+                    : UdpStreamKind::AudioSys;
+                sess->telemetry.record_udp_arrival(
+                    kind, a.seq, a.timestamp_us, now_us, static_cast<size_t>(n));
             }
         } else {
             sess->telemetry.record_rx_bytes(static_cast<size_t>(n));
@@ -911,20 +1196,56 @@ void PeerManager::udp_recv_loop() {
 }
 
 void PeerManager::maintenance_loop() {
-    while (running_) {
+    constexpr uint64_t kLivenessTimeoutUs = 8'000'000ULL;
+    constexpr uint64_t kHandshakeStuckTimeoutUs = 10'000'000ULL;
+
+    while (running_.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        if (!running_) break;
+        if (!running_.load(std::memory_order_acquire)) break;
 
         const uint64_t now_us = qpc_now_us();
         std::vector<std::shared_ptr<PeerSession>> active;
+        std::vector<std::shared_ptr<PeerSession>> timed_out;
         {
             std::lock_guard<std::mutex> lock(sessions_mutex_);
             for (auto& [id, sess] : sessions_) {
                 sess->telemetry.tick(now_us);
                 if (sess->info.state == PeerConnectionState::Connected) {
-                    active.push_back(sess);
+                    const uint64_t last_seen = sess->last_seen_us.load(std::memory_order_relaxed);
+                    if (last_seen > 0 && now_us > last_seen && (now_us - last_seen) >= kLivenessTimeoutUs) {
+                        sess->info.state = PeerConnectionState::Disconnected;
+                        timed_out.push_back(sess);
+                    } else {
+                        active.push_back(sess);
+                    }
+                } else if (sess->info.state == PeerConnectionState::Handshaking) {
+                    if (sess->last_connect_attempt_us > 0 &&
+                        now_us > sess->last_connect_attempt_us &&
+                        (now_us - sess->last_connect_attempt_us) >= kHandshakeStuckTimeoutUs) {
+                        sess->info.state = PeerConnectionState::Disconnected;
+                    }
                 }
             }
+        }
+
+        for (auto& sess : timed_out) {
+            log_warn("PeerManager: peer " + sess->info.id + " liveness timeout (8s silence); disconnecting");
+            uintptr_t cs = ~uintptr_t(0);
+            {
+                std::lock_guard<std::mutex> sl(sess->ctrl_sock_mutex);
+                cs = sess->ctrl_sock;
+                sess->ctrl_sock = ~uintptr_t(0);
+            }
+            close_socket_handle(cs);
+
+            uintptr_t bs = ~uintptr_t(0);
+            {
+                std::lock_guard<std::mutex> bl(sess->bulk_sock_mutex);
+                bs = sess->bulk_sock;
+                sess->bulk_sock = ~uintptr_t(0);
+            }
+            close_socket_handle(bs);
+            notify_state(sess);
         }
 
         for (auto& sess : active) {
@@ -948,19 +1269,29 @@ void PeerManager::maintenance_loop() {
             manuals = settings_.manual_peers;
         }
         for (const auto& mp : manuals) {
+            const auto canon_ips = resolve_canonical_ips(mp.ip);
             bool already_connected = false;
             {
                 std::lock_guard<std::mutex> lock(sessions_mutex_);
                 for (const auto& [id, sess] : sessions_) {
-                    if (sess->info.ip == mp.ip && sess->info.state == PeerConnectionState::Connected) {
-                        already_connected = true;
-                        break;
+                    if (sess->info.state == PeerConnectionState::Connected ||
+                        sess->info.state == PeerConnectionState::Handshaking) {
+                        if (sess->info.realtime_port == mp.port &&
+                            std::find(canon_ips.begin(), canon_ips.end(), sess->info.ip) != canon_ips.end()) {
+                            already_connected = true;
+                            break;
+                        }
                     }
                 }
             }
-            if (already_connected) continue;
 
             const std::string bkey = mp.ip + ":" + std::to_string(mp.port);
+            if (already_connected) {
+                std::lock_guard<std::mutex> lock(sessions_mutex_);
+                manual_backoff_[bkey] = {0, 1};
+                continue;
+            }
+
             bool should_try = false;
             {
                 std::lock_guard<std::mutex> lock(sessions_mutex_);
@@ -972,9 +1303,9 @@ void PeerManager::maintenance_loop() {
                 }
             }
             if (should_try) {
-                std::thread([this, ip = mp.ip, port = mp.port]() {
+                spawn_worker([this, ip = mp.ip, port = mp.port]() {
                     connect_manual_peer(ip, port);
-                }).detach();
+                });
             }
         }
     }
@@ -1040,17 +1371,41 @@ bool PeerManager::send_control(const PeerId& peer_id, const std::vector<uint8_t>
     if (!sess->realtime_cipher.is_ready()) return false;
 
     const uint8_t aad = 0x02;
-    std::lock_guard<std::mutex> sl(sess->ctrl_sock_mutex);
-    if (sess->ctrl_sock == ~uintptr_t(0)) return false;
+    bool ok = false;
+    uintptr_t failed_sock = ~uintptr_t(0);
+    {
+        std::lock_guard<std::mutex> sl(sess->ctrl_sock_mutex);
+        if (sess->ctrl_sock == ~uintptr_t(0)) return false;
 
-    const uint64_t seq = sess->ctrl_tx_seq.fetch_add(1, std::memory_order_relaxed) & ~(1ULL << 63);
-    std::vector<uint8_t> enc;
-    if (!sess->realtime_cipher.encrypt(seq, &aad, 1, frame.data(), frame.size(), enc)) {
-        return false;
+        const uint64_t seq = sess->ctrl_tx_seq.fetch_add(1, std::memory_order_relaxed) & ~(1ULL << 63);
+        std::vector<uint8_t> enc;
+        if (!sess->realtime_cipher.encrypt(seq, &aad, 1, frame.data(), frame.size(), enc)) {
+            return false;
+        }
+        if (send_tcp_frame(sess->ctrl_sock, enc)) {
+            sess->telemetry.record_tx_bytes(enc.size());
+            ok = true;
+        } else {
+            failed_sock = sess->ctrl_sock;
+            sess->ctrl_sock = ~uintptr_t(0);
+        }
     }
-    if (send_tcp_frame(sess->ctrl_sock, enc)) {
-        sess->telemetry.record_tx_bytes(enc.size());
-        return true;
+
+    if (ok) return true;
+
+    if (failed_sock != ~uintptr_t(0)) {
+        close_socket_handle(failed_sock);
+        bool state_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            if (sess->info.state != PeerConnectionState::Disconnected) {
+                sess->info.state = PeerConnectionState::Disconnected;
+                state_changed = true;
+            }
+        }
+        if (state_changed) {
+            notify_state(sess);
+        }
     }
     return false;
 }
@@ -1075,18 +1430,28 @@ bool PeerManager::send_bulk(const PeerId& peer_id, const std::vector<uint8_t>& f
     }
 
     const uint8_t aad = 0x03;
-    std::lock_guard<std::mutex> bl(sess->bulk_sock_mutex);
-    if (sess->bulk_sock == ~uintptr_t(0)) return false;
+    bool ok = false;
+    uintptr_t failed_sock = ~uintptr_t(0);
+    {
+        std::lock_guard<std::mutex> bl(sess->bulk_sock_mutex);
+        if (sess->bulk_sock == ~uintptr_t(0)) return false;
 
-    const uint64_t seq = sess->bulk_tx_seq.fetch_add(1, std::memory_order_relaxed);
-    std::vector<uint8_t> enc;
-    if (!sess->bulk_cipher.encrypt(seq, &aad, 1, frame.data(), frame.size(), enc)) {
-        return false;
+        const uint64_t seq = sess->bulk_tx_seq.fetch_add(1, std::memory_order_relaxed) & ~(1ULL << 63);
+        std::vector<uint8_t> enc;
+        if (!sess->bulk_cipher.encrypt(seq, &aad, 1, frame.data(), frame.size(), enc)) {
+            return false;
+        }
+        if (send_tcp_frame(sess->bulk_sock, enc)) {
+            sess->telemetry.record_tx_bytes(enc.size());
+            ok = true;
+        } else {
+            failed_sock = sess->bulk_sock;
+            sess->bulk_sock = ~uintptr_t(0);
+        }
     }
-    if (send_tcp_frame(sess->bulk_sock, enc)) {
-        sess->telemetry.record_tx_bytes(enc.size());
-        return true;
-    }
+
+    if (ok) return true;
+    close_socket_handle(failed_sock);
     return false;
 }
 
