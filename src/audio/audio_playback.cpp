@@ -34,6 +34,21 @@ bool is_virtual_audio_name(const std::string& name) {
            low.find("virtual") != std::string::npos ||
            low.find("voicemeeter") != std::string::npos;
 }
+
+WAVEFORMATEXTENSIBLE make_render_pcm_fmt(uint32_t sample_rate, uint16_t container_bits, uint16_t valid_bits) {
+    WAVEFORMATEXTENSIBLE wf{};
+    wf.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    wf.Format.nChannels = 2;
+    wf.Format.nSamplesPerSec = sample_rate;
+    wf.Format.wBitsPerSample = container_bits;
+    wf.Format.nBlockAlign = static_cast<WORD>(2 * (container_bits / 8));
+    wf.Format.nAvgBytesPerSec = sample_rate * wf.Format.nBlockAlign;
+    wf.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    wf.Samples.wValidBitsPerSample = valid_bits;
+    wf.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    wf.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+    return wf;
+}
 } // namespace
 
 AudioPlayback::~AudioPlayback() {
@@ -96,9 +111,16 @@ std::vector<AudioDeviceItem> AudioPlayback::enumerate_render_devices() {
     return list;
 }
 
-bool AudioPlayback::start(const std::string& device_id) {
+bool AudioPlayback::start(const std::string& device_id,
+                          uint32_t sample_rate,
+                          uint8_t bit_depth,
+                          bool exclusive_mode) {
     stop();
     device_id_ = device_id;
+    target_sample_rate_ = (sample_rate == 96000) ? 96000 : 48000;
+    target_bit_depth_ = (bit_depth == 24) ? 24 : 16;
+    exclusive_mode_ = exclusive_mode;
+
     stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     running_.store(true, std::memory_order_release);
     worker_ = std::thread(&AudioPlayback::playback_thread_proc, this);
@@ -116,12 +138,6 @@ void AudioPlayback::stop() {
     if (stop_event_) {
         CloseHandle(static_cast<HANDLE>(stop_event_));
         stop_event_ = nullptr;
-    }
-}
-
-void AudioPlayback::set_device(const std::string& device_id) {
-    if (device_id_ != device_id) {
-        start(device_id);
     }
 }
 
@@ -143,24 +159,34 @@ void AudioPlayback::set_focused_peer(const PeerId& peer_id) {
     focused_peer_ = peer_id;
 }
 
-std::shared_ptr<AudioPlayback::PeerChannel> AudioPlayback::get_or_create_channel(const PeerId& peer_id) {
+std::shared_ptr<AudioPlayback::PeerChannel> AudioPlayback::get_or_create_channel(const PeerId& peer_id, uint32_t stream_rate) {
     std::lock_guard<std::mutex> lock(channels_mutex_);
     auto it = channels_.find(peer_id);
-    if (it != channels_.end()) return it->second;
-    auto ch = std::make_shared<PeerChannel>(initial_jitter_ms_.load(std::memory_order_relaxed));
+    if (it != channels_.end()) {
+        if (it->second->rate == stream_rate) {
+            return it->second;
+        }
+        auto ch = std::make_shared<PeerChannel>(stream_rate, initial_jitter_ms_.load(std::memory_order_relaxed));
+        ch->gain = it->second->gain;
+        ch->muted = it->second->muted;
+        channels_[peer_id] = ch;
+        return ch;
+    }
+    auto ch = std::make_shared<PeerChannel>(stream_rate, initial_jitter_ms_.load(std::memory_order_relaxed));
     channels_[peer_id] = ch;
     return ch;
 }
 
 void AudioPlayback::set_peer_mix(const PeerId& peer_id, float gain, bool muted) {
-    auto ch = get_or_create_channel(peer_id);
+    auto ch = get_or_create_channel(peer_id, target_sample_rate_);
     ch->gain = std::clamp(gain, 0.0f, 2.0f);
     ch->muted = muted;
 }
 
-void AudioPlayback::push_peer_pcm(const PeerId& peer_id, const float* interleaved_48k_stereo, size_t frames_per_ch) {
-    auto ch = get_or_create_channel(peer_id);
-    ch->jitter.push_frame(interleaved_48k_stereo, frames_per_ch);
+void AudioPlayback::push_peer_pcm(const PeerId& peer_id, const float* interleaved_stereo,
+                                  size_t frames_per_ch, uint32_t stream_sample_rate) {
+    auto ch = get_or_create_channel(peer_id, stream_sample_rate == 96000 ? 96000 : 48000);
+    ch->jitter.push_frame(interleaved_stereo, frames_per_ch);
 }
 
 void AudioPlayback::remove_peer(const PeerId& peer_id) {
@@ -170,6 +196,7 @@ void AudioPlayback::remove_peer(const PeerId& peer_id) {
 
 PeerAudioPlaybackStats AudioPlayback::get_peer_stats(const PeerId& peer_id) const {
     PeerAudioPlaybackStats stats;
+    stats.wasapi_period_ms = wasapi_period_ms_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(channels_mutex_);
     auto it = channels_.find(peer_id);
     if (it != channels_.end()) {
@@ -192,6 +219,9 @@ void AudioPlayback::playback_thread_proc() {
     IAudioClient* client = nullptr;
     IAudioRenderClient* render = nullptr;
     WAVEFORMATEX* mix_fmt = nullptr;
+    WAVEFORMATEXTENSIBLE excl_fmt = make_render_pcm_fmt(
+        target_sample_rate_, target_bit_depth_ == 24 ? 32 : 16, target_bit_depth_ == 24 ? 24 : 16);
+    bool owns_mix_fmt = false;
 
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                   __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
@@ -209,15 +239,63 @@ void AudioPlayback::playback_thread_proc() {
     }
     if (SUCCEEDED(hr) && client) {
         hr = client->GetMixFormat(&mix_fmt);
+        owns_mix_fmt = SUCCEEDED(hr) && mix_fmt != nullptr;
     }
 
     HANDLE audio_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     UINT32 buffer_frames = 0;
+    bool using_exclusive = false;
 
     if (SUCCEEDED(hr) && client && mix_fmt && audio_event) {
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                200000, 0, mix_fmt, nullptr);
-        if (SUCCEEDED(hr)) {
+        bool initialized = false;
+        if (exclusive_mode_ && device) {
+            REFERENCE_TIME def_period = 0, min_period = 0;
+            client->GetDevicePeriod(&def_period, &min_period);
+            if (min_period == 0) min_period = 100000;
+            hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    min_period, min_period, &excl_fmt.Format, nullptr);
+            if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+                UINT32 frames = 0;
+                client->GetBufferSize(&frames);
+                client->Release();
+                client = nullptr;
+                device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+                if (client) {
+                    const REFERENCE_TIME aligned_hns = static_cast<REFERENCE_TIME>(
+                        (10000000.0 * frames / excl_fmt.Format.nSamplesPerSec) + 0.5);
+                    hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                            aligned_hns, aligned_hns, &excl_fmt.Format, nullptr);
+                }
+            }
+            if (SUCCEEDED(hr) && client) {
+                if (owns_mix_fmt && mix_fmt) { CoTaskMemFree(mix_fmt); owns_mix_fmt = false; }
+                mix_fmt = &excl_fmt.Format;
+                initialized = true;
+                using_exclusive = true;
+                log_info("AudioPlayback: WASAPI Exclusive mode active (" +
+                         std::to_string(excl_fmt.Format.nSamplesPerSec) + " Hz, " +
+                         std::to_string(excl_fmt.Samples.wValidBitsPerSample) + "-bit)");
+            } else {
+                log_warn("AudioPlayback: Exclusive mode failed, falling back to Shared mode");
+                if (client) { client->Release(); client = nullptr; }
+                device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+            }
+        }
+
+        if (!initialized && client && mix_fmt) {
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    200000, 0, mix_fmt, nullptr);
+            initialized = SUCCEEDED(hr);
+        }
+
+        if (initialized && client) {
+            REFERENCE_TIME def_p = 0, min_p = 0;
+            if (SUCCEEDED(client->GetDevicePeriod(&def_p, &min_p))) {
+                const REFERENCE_TIME chosen = using_exclusive ? min_p : def_p;
+                if (chosen > 0) {
+                    wasapi_period_ms_.store(static_cast<double>(chosen) / 10000.0, std::memory_order_relaxed);
+                }
+            }
             client->SetEventHandle(audio_event);
             client->GetBufferSize(&buffer_frames);
             hr = client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&render));
@@ -242,18 +320,18 @@ void AudioPlayback::playback_thread_proc() {
             if (w == WAIT_OBJECT_0 || !running_.load(std::memory_order_acquire)) break;
 
             UINT32 padding = 0;
-            if (FAILED(client->GetCurrentPadding(&padding))) continue;
-            const UINT32 avail = (buffer_frames > padding) ? (buffer_frames - padding) : 0;
+            if (!using_exclusive) {
+                if (FAILED(client->GetCurrentPadding(&padding))) continue;
+            }
+            const UINT32 avail = using_exclusive
+                ? buffer_frames
+                : ((buffer_frames > padding) ? (buffer_frames - padding) : 0);
             if (avail == 0) continue;
 
             BYTE* out_ptr = nullptr;
             if (FAILED(render->GetBuffer(avail, &out_ptr)) || !out_ptr) continue;
 
-            // Compute required 48kHz stereo frames
-            const double rate_ratio = static_cast<double>(kAudioSampleRate) / static_cast<double>(mix_fmt->nSamplesPerSec);
-            const size_t src_frames = std::max<size_t>(1, static_cast<size_t>(std::ceil(static_cast<double>(avail) * rate_ratio)));
-            mix_buf.assign(src_frames * 2, 0.0f);
-            ch_buf.resize(src_frames * 2);
+            mix_buf.assign(avail * 2, 0.0f);
 
             std::vector<std::pair<PeerId, std::shared_ptr<PeerChannel>>> snapshot;
             {
@@ -273,6 +351,10 @@ void AudioPlayback::playback_thread_proc() {
             const float duck_f = ducking_factor_.load(std::memory_order_relaxed);
 
             for (auto& [pid, ch] : snapshot) {
+                const double rate_ratio = static_cast<double>(ch->rate) / static_cast<double>(mix_fmt->nSamplesPerSec);
+                const size_t src_frames = std::max<size_t>(1, static_cast<size_t>(std::ceil(static_cast<double>(avail) * rate_ratio)));
+                ch_buf.resize(src_frames * 2);
+
                 const size_t popped = ch->jitter.pop_frames(ch_buf.data(), src_frames);
                 if (popped == 0) {
                     ch->vu_l *= 0.85f;
@@ -286,9 +368,14 @@ void AudioPlayback::playback_thread_proc() {
                 }
 
                 float peak_l = 0.0f, peak_r = 0.0f;
-                for (size_t i = 0; i < src_frames; ++i) {
-                    const float sl = ch_buf[i * 2] * eff_gain;
-                    const float sr = ch_buf[i * 2 + 1] * eff_gain;
+                for (UINT32 i = 0; i < avail; ++i) {
+                    const double src_pos = static_cast<double>(i) * rate_ratio;
+                    const size_t s0 = std::min<size_t>(static_cast<size_t>(src_pos), src_frames - 1);
+                    const size_t s1 = std::min<size_t>(s0 + 1, src_frames - 1);
+                    const float frac = static_cast<float>(src_pos - static_cast<double>(s0));
+
+                    const float sl = (ch_buf[s0 * 2] + (ch_buf[s1 * 2] - ch_buf[s0 * 2]) * frac) * eff_gain;
+                    const float sr = (ch_buf[s0 * 2 + 1] + (ch_buf[s1 * 2 + 1] - ch_buf[s0 * 2 + 1]) * frac) * eff_gain;
                     mix_buf[i * 2] += sl;
                     mix_buf[i * 2 + 1] += sr;
                     peak_l = std::max(peak_l, std::abs(sl));
@@ -298,15 +385,9 @@ void AudioPlayback::playback_thread_proc() {
                 ch->vu_r = ch->vu_r * 0.6f + std::clamp(peak_r, 0.0f, 1.0f) * 0.4f;
             }
 
-            // Write mixed audio to WASAPI output buffer (linearly interpolated if sample rate != 48 kHz)
             for (UINT32 i = 0; i < avail; ++i) {
-                const double src_pos = static_cast<double>(i) * rate_ratio;
-                const size_t s0 = std::min<size_t>(static_cast<size_t>(src_pos), src_frames - 1);
-                const size_t s1 = std::min<size_t>(s0 + 1, src_frames - 1);
-                const float frac = static_cast<float>(src_pos - static_cast<double>(s0));
-
-                float l = mix_buf[s0 * 2] + (mix_buf[s1 * 2] - mix_buf[s0 * 2]) * frac;
-                float r = mix_buf[s0 * 2 + 1] + (mix_buf[s1 * 2 + 1] - mix_buf[s0 * 2 + 1]) * frac;
+                float l = mix_buf[i * 2];
+                float r = mix_buf[i * 2 + 1];
                 if (std::abs(l) > 0.98f) l = std::tanh(l);
                 if (std::abs(r) > 0.98f) r = std::tanh(r);
 
@@ -315,6 +396,14 @@ void AudioPlayback::playback_thread_proc() {
                     dst[0] = l;
                     if (out_ch >= 2) dst[1] = r;
                     for (UINT16 c = 2; c < out_ch; ++c) dst[c] = 0.0f;
+                } else if (!out_float && mix_fmt->wBitsPerSample == 32) {
+                    // 24-in-32 or 32-bit integer PCM
+                    int32_t* dst = reinterpret_cast<int32_t*>(out_ptr) + i * out_ch;
+                    dst[0] = static_cast<int32_t>(std::llround(static_cast<double>(std::clamp(l, -1.0f, 1.0f)) * 2147483647.0));
+                    if (out_ch >= 2) {
+                        dst[1] = static_cast<int32_t>(std::llround(static_cast<double>(std::clamp(r, -1.0f, 1.0f)) * 2147483647.0));
+                    }
+                    for (UINT16 c = 2; c < out_ch; ++c) dst[c] = 0;
                 } else if (mix_fmt->wBitsPerSample == 16) {
                     int16_t* dst = reinterpret_cast<int16_t*>(out_ptr) + i * out_ch;
                     dst[0] = static_cast<int16_t>(std::lrint(l * 32767.0f));
@@ -331,7 +420,7 @@ void AudioPlayback::playback_thread_proc() {
 
     if (audio_event) CloseHandle(audio_event);
     if (render) render->Release();
-    if (mix_fmt) CoTaskMemFree(mix_fmt);
+    if (owns_mix_fmt && mix_fmt) CoTaskMemFree(mix_fmt);
     if (client) client->Release();
     if (device) device->Release();
     if (enumerator) enumerator->Release();

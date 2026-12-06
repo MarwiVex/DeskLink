@@ -18,16 +18,16 @@ void UiWindow::render_tab_network() {
     ImGui::SeparatorText("Network Profile Presets");
     const char* preset_names[] = {
         "Ethernet Ultra-Low Latency (0us coalesce, PCM16, 2.5ms)",
-        "Wi-Fi Resilient (2.5ms coalesce, Opus 96k, 10ms, 20ms jitter)",
-        "Mixed LAN (1ms coalesce, Opus 160k, 5ms, 10ms jitter)"
+        "Wi-Fi Resilient (2.5ms coalesce, Opus 96k + FEC, 10ms, 20ms jitter)",
+        "Mixed LAN (1ms coalesce, Opus 160k + FEC, 5ms, 10ms jitter)"
     };
     int preset_idx = static_cast<int>(cfg.network.preset);
-    ImGui::SetNextItemWidth(440.0f);
+    ImGui::SetNextItemWidth(470.0f);
     if (ImGui::Combo("Preset", &preset_idx, preset_names, 3)) {
         app_.apply_network_preset(static_cast<NetworkPreset>(preset_idx));
     }
 
-    ImGui::SeparatorText("Security & Pairing (ECDH P-256 + AES-256-GCM)");
+    ImGui::SeparatorText("Security & Pairing (TOFU ECDSA P-256 + ECDH + AES-256-GCM)");
     ImGui::SetNextItemWidth(160.0f);
     ImGui::InputText("Pairing PIN", state_.pairing_pin, sizeof(state_.pairing_pin));
     ImGui::SameLine();
@@ -36,32 +36,48 @@ void UiWindow::render_tab_network() {
         app_.update_config(cfg);
     }
     ImGui::SameLine();
-    bool auto_disc = cfg.network.auto_discovery;
-    if (ImGui::Checkbox("LAN Auto-Discovery", &auto_disc)) {
-        cfg.network.auto_discovery = auto_disc;
+    if (ImGui::Checkbox("Require PIN on First Pair (TOFU)", &cfg.network.tofu_require_pin_first_pair)) {
+        app_.update_config(cfg);
+    }
+
+    if (ImGui::Checkbox("UDP Auto-Discovery", &cfg.network.auto_discovery)) {
         app_.update_config(cfg);
     }
     ImGui::SameLine();
-    bool dscp = cfg.network.dscp_qos;
-    if (ImGui::Checkbox("DSCP QoS (EF)", &dscp)) {
-        cfg.network.dscp_qos = dscp;
+    if (ImGui::Checkbox("mDNS (_desklink._udp.local)", &cfg.network.mdns_enabled)) {
+        app_.update_config(cfg);
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Dual-Stack IPv6", &cfg.network.ipv6_enabled)) {
+        app_.update_config(cfg);
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("DSCP QoS (EF)", &cfg.network.dscp_qos)) {
         app_.update_config(cfg);
     }
 
     const auto local_ips = get_local_ipv4_addresses();
+    const auto local_ip6 = get_local_ipv6_addresses();
     std::string ips_str;
     for (size_t i = 0; i < local_ips.size(); ++i) {
-        if (i > 0) ips_str += ", ";
+        if (!ips_str.empty()) ips_str += ", ";
         ips_str += local_ips[i];
     }
-    ImGui::TextDisabled("Local Peer ID: %s | Local IPs: %s | Ports: RT=%u, Disc=%u, Bulk=%u",
+    for (size_t i = 0; i < local_ip6.size() && i < 2; ++i) {
+        if (!ips_str.empty()) ips_str += ", ";
+        ips_str += local_ip6[i];
+    }
+    const std::string local_fp = app_.identity_store().local_fingerprint();
+    ImGui::TextDisabled("Local Peer ID: %s | Identity FP: %s",
                         cfg.network.local_peer_id.c_str(),
+                        local_fp.empty() ? "uninitialized" : local_fp.c_str());
+    ImGui::TextDisabled("Local IPs: %s | Ports: RT=%u, Disc=%u, Bulk=%u, mDNS=5353",
                         ips_str.empty() ? "none" : ips_str.c_str(),
                         cfg.network.realtime_port,
                         cfg.network.discovery_port,
                         cfg.network.bulk_port);
 
-    ImGui::SeparatorText("Connect Manual Peer (Subnets / VLAN / Tailscale / ZeroTier)");
+    ImGui::SeparatorText("Connect Manual Peer (Subnets / VLAN / IPv6 / Tailscale / ZeroTier)");
     ImGui::SetNextItemWidth(160.0f);
     ImGui::InputText("IP Address", state_.manual_ip, sizeof(state_.manual_ip));
     ImGui::SameLine();
@@ -78,15 +94,16 @@ void UiWindow::render_tab_network() {
     ImGui::SeparatorText("Connected Peers & Live Telemetry");
     const auto peers = app_.peer_manager().peers();
     if (peers.empty()) {
-        ImGui::TextDisabled("Waiting for peers on LAN or manual connection...");
+        ImGui::TextDisabled("Waiting for peers on LAN, mDNS, or manual connection...");
     } else {
-        if (ImGui::BeginTable("PeerTelemetryTable", 7, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+        if (ImGui::BeginTable("PeerTelemetryTable", 8, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
             ImGui::TableSetupColumn("Hostname");
             ImGui::TableSetupColumn("IP / MAC");
             ImGui::TableSetupColumn("State");
+            ImGui::TableSetupColumn("Trust");
             ImGui::TableSetupColumn("RTT (ms)");
             ImGui::TableSetupColumn("Jitter (ms)");
-            ImGui::TableSetupColumn("Loss %");
+            ImGui::TableSetupColumn("Loss / FEC");
             ImGui::TableSetupColumn("TX / RX kbps");
             ImGui::TableHeadersRow();
 
@@ -105,13 +122,17 @@ void UiWindow::render_tab_network() {
                 if (p.state == PeerConnectionState::Connected) { st = "Connected"; col = ImVec4(0.2f, 0.9f, 0.4f, 1.0f); }
                 else if (p.state == PeerConnectionState::Handshaking) { st = "Handshaking"; col = ImVec4(0.95f, 0.8f, 0.2f, 1.0f); }
                 else if (p.state == PeerConnectionState::AuthFailed) { st = "PIN Mismatch"; col = ImVec4(0.95f, 0.3f, 0.3f, 1.0f); }
+                else if (p.state == PeerConnectionState::KeyMismatch) { st = "Key Mismatch!"; col = ImVec4(1.0f, 0.2f, 0.25f, 1.0f); }
                 ImGui::TextColored(col, "%s", st);
+                ImGui::TableNextColumn();
+                ImGui::Text("%s", p.trusted_by_tofu ? "TOFU" : "PIN");
                 ImGui::TableNextColumn();
                 ImGui::Text("%.2f", p.telemetry.rtt_ms);
                 ImGui::TableNextColumn();
                 ImGui::Text("%.2f", p.telemetry.jitter_ms);
                 ImGui::TableNextColumn();
-                ImGui::Text("%.2f%%", p.telemetry.packet_loss_pct);
+                ImGui::Text("%.2f%% / %llu", p.telemetry.packet_loss_pct,
+                            static_cast<unsigned long long>(p.telemetry.fec_recovered));
                 ImGui::TableNextColumn();
                 ImGui::Text("%.0f / %.0f", p.telemetry.tx_kbps, p.telemetry.rx_kbps);
             }
@@ -129,6 +150,38 @@ void UiWindow::render_tab_network() {
             ImGui::PlotLines("Jitter History (ms)", jit_hist.data(), static_cast<int>(jit_hist.size()),
                              0, nullptr, 0.0f, 15.0f, ImVec2(ImGui::GetContentRegionAvail().x, 70.0f));
         }
+    }
+
+    ImGui::SeparatorText("Trusted Peers (TOFU Public Key Store)");
+    const auto trusted = app_.identity_store().trusted_peers();
+    if (trusted.empty()) {
+        ImGui::TextDisabled("No TOFU peer keys stored yet. Pair with a peer using the PIN to pin its ECDSA P-256 identity.");
+    } else if (ImGui::BeginTable("TrustedPeersTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Hostname");
+        ImGui::TableSetupColumn("Peer ID");
+        ImGui::TableSetupColumn("ECDSA Fingerprint");
+        ImGui::TableSetupColumn("Trusted At");
+        ImGui::TableSetupColumn("Action");
+        ImGui::TableHeadersRow();
+
+        for (const auto& tp : trusted) {
+            ImGui::TableNextRow();
+            ImGui::PushID(tp.peer_id.c_str());
+            ImGui::TableNextColumn();
+            ImGui::Text("%s", tp.hostname.empty() ? "-" : tp.hostname.c_str());
+            ImGui::TableNextColumn();
+            ImGui::Text("%s", tp.peer_id.c_str());
+            ImGui::TableNextColumn();
+            ImGui::Text("%s", tp.fingerprint.c_str());
+            ImGui::TableNextColumn();
+            ImGui::Text("%s", tp.trusted_at.empty() ? "-" : tp.trusted_at.c_str());
+            ImGui::TableNextColumn();
+            if (ImGui::Button("Revoke")) {
+                app_.identity_store().revoke_peer(tp.peer_id);
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
     }
 }
 

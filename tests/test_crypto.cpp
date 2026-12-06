@@ -1,6 +1,8 @@
 #include "crypto/crypto_engine.h"
+#include "crypto/identity_store.h"
 
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <vector>
 
@@ -8,6 +10,7 @@
 
 int main() {
     using namespace desklink;
+    namespace fs = std::filesystem;
 
     // 1. Ephemeral ECDH P-256 key exchange
     CryptoEngine alice, bob;
@@ -20,7 +23,48 @@ int main() {
     CHECK(bob.derive_shared_secret(pub_a, sec_b));
     CHECK(sec_a == sec_b);
 
-    // 2. PIN proof verification
+    // 2. Persistent ECDSA P-256 identity sign/verify + fingerprint
+    std::vector<uint8_t> id_priv, id_pub;
+    CHECK(CryptoEngine::generate_ecdsa_keypair(id_priv, id_pub));
+    const std::string fp = CryptoEngine::format_fingerprint(id_pub);
+    CHECK(!fp.empty() && fp.find(':') != std::string::npos);
+
+    const std::string transcript = "DeskLink-v2-Transcript";
+    std::vector<uint8_t> sig;
+    CHECK(CryptoEngine::ecdsa_sign(id_priv, reinterpret_cast<const uint8_t*>(transcript.data()), transcript.size(), sig));
+    CHECK(CryptoEngine::ecdsa_verify(id_pub, reinterpret_cast<const uint8_t*>(transcript.data()), transcript.size(), sig));
+    sig[0] ^= 0x5A;
+    CHECK(!CryptoEngine::ecdsa_verify(id_pub, reinterpret_cast<const uint8_t*>(transcript.data()), transcript.size(), sig));
+
+    // 3. DPAPI IdentityStore + TOFU trust & mismatch detection
+    const fs::path tmp_dir = fs::temp_directory_path() / "desklink_v2_test_identity";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    {
+        IdentityStore store;
+        CHECK(store.init(tmp_dir.string()));
+        CHECK(!store.local_public_key().empty());
+        CHECK(!store.local_fingerprint().empty());
+
+        CHECK(store.check_peer_identity("peer_remote_1", id_pub) == TofuCheckResult::UnknownPeer);
+        CHECK(store.trust_peer("peer_remote_1", "LAPTOP-TEST", id_pub));
+        CHECK(store.check_peer_identity("peer_remote_1", id_pub) == TofuCheckResult::TrustedMatch);
+
+        std::vector<uint8_t> rogue_priv, rogue_pub;
+        CHECK(CryptoEngine::generate_ecdsa_keypair(rogue_priv, rogue_pub));
+        CHECK(store.check_peer_identity("peer_remote_1", rogue_pub) == TofuCheckResult::KeyMismatch);
+    }
+    // Re-open store to confirm DPAPI & trusted peers JSON persistence
+    {
+        IdentityStore store2;
+        CHECK(store2.init(tmp_dir.string()));
+        CHECK(store2.check_peer_identity("peer_remote_1", id_pub) == TofuCheckResult::TrustedMatch);
+        CHECK(store2.revoke_peer("peer_remote_1"));
+        CHECK(store2.check_peer_identity("peer_remote_1", id_pub) == TofuCheckResult::UnknownPeer);
+    }
+    fs::remove_all(tmp_dir, ec);
+
+    // 4. PIN proof verification
     const std::string pin = "482910";
     const auto proof_a = CryptoEngine::compute_pin_proof(pin, pub_a, pub_b, "peer_a");
     const auto proof_a_expected = CryptoEngine::compute_pin_proof(pin, pub_a, pub_b, "peer_a");
@@ -28,7 +72,7 @@ int main() {
     CHECK(CryptoEngine::constant_time_equal(proof_a.data(), proof_a_expected.data(), 32));
     CHECK(!CryptoEngine::constant_time_equal(proof_a.data(), proof_bad_pin.data(), 32));
 
-    // 3. Session key derivation symmetry (A.tx == B.rx, A.rx == B.tx)
+    // 5. Session key derivation symmetry (A.tx == B.rx, A.rx == B.tx)
     const SessionKeys ka = CryptoEngine::derive_session_keys(sec_a, pin, "peer_a", "peer_b");
     const SessionKeys kb = CryptoEngine::derive_session_keys(sec_b, pin, "peer_b", "peer_a");
     CHECK(ka.tx_key == kb.rx_key);
@@ -36,19 +80,18 @@ int main() {
     CHECK(ka.tx_salt == kb.rx_salt);
     CHECK(ka.rx_salt == kb.tx_salt);
 
-    // 4. AES-256-GCM encryption/decryption & tamper/replay rejection
+    // 6. AES-256-GCM encryption/decryption & tamper/replay rejection
     PeerCipher ca, cb;
     CHECK(ca.init(ka));
     CHECK(cb.init(kb));
 
-    const uint8_t aad[4] = {0x44, 0x4C, 0x4B, 0x31};
-    const std::string msg = "Low-latency encrypted KVM payload";
+    const uint8_t aad[4] = {0x44, 0x4C, 0x4B, 0x32};
+    const std::string msg = "Low-latency encrypted KVM payload v2";
     std::vector<uint8_t> pkt1, pkt2, plain;
     CHECK(ca.encrypt(10, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt1));
     CHECK(ca.encrypt(12, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt2));
 
     uint64_t out_seq = 0;
-    // Out-of-order UDP mode accepts 12 then 10, rejects replay of 12
     CHECK(cb.decrypt(pkt2.data(), pkt2.size(), aad, sizeof(aad), true, out_seq, plain));
     CHECK(out_seq == 12);
     CHECK(std::string(plain.begin(), plain.end()) == msg);
@@ -56,9 +99,8 @@ int main() {
     CHECK(cb.decrypt(pkt1.data(), pkt1.size(), aad, sizeof(aad), true, out_seq, plain));
     CHECK(out_seq == 10);
 
-    CHECK(!cb.decrypt(pkt2.data(), pkt2.size(), aad, sizeof(aad), true, out_seq, plain)); // Replay rejected
+    CHECK(!cb.decrypt(pkt2.data(), pkt2.size(), aad, sizeof(aad), true, out_seq, plain));
 
-    // Tamper check
     std::vector<uint8_t> pkt3;
     CHECK(ca.encrypt(13, aad, sizeof(aad), reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), pkt3));
     pkt3.back() ^= 0x01;

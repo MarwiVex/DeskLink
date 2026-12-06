@@ -62,9 +62,15 @@ void PeerTelemetry::record_rx_bytes(size_t bytes) {
     rx_bytes_accum_ += bytes;
 }
 
-void PeerTelemetry::set_audio_jitter_depth_ms(double depth_ms) {
+void PeerTelemetry::record_fec_recovery() {
     std::lock_guard<std::mutex> lock(mutex_);
-    snap_.audio_jitter_depth_ms = depth_ms;
+    snap_.fec_recovered++;
+}
+
+void PeerTelemetry::set_audio_metrics(double jitter_depth_ms, double e2e_latency_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    snap_.audio_jitter_depth_ms = jitter_depth_ms;
+    snap_.audio_e2e_latency_ms = e2e_latency_ms;
 }
 
 void PeerTelemetry::tick(uint64_t now_us) {

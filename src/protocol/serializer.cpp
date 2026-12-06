@@ -47,8 +47,6 @@ ByteReader start_read(const uint8_t* data, size_t len, MsgType expected, bool& o
 }
 } // namespace
 
-// ---- ByteWriter ----
-
 void ByteWriter::write_u8(uint8_t v) { buf_.push_back(v); }
 
 void ByteWriter::write_u16(uint16_t v) {
@@ -100,8 +98,6 @@ void ByteWriter::write_blob(const std::vector<uint8_t>& b) {
     write_u32(len);
     write_bytes(b.data(), len);
 }
-
-// ---- ByteReader ----
 
 bool ByteReader::read_u8(uint8_t& out) {
     if (remaining() < 1) return false;
@@ -176,8 +172,6 @@ bool ByteReader::read_blob(std::vector<uint8_t>& out, size_t max_len) {
     return true;
 }
 
-// ---- Message Serializers ----
-
 MsgType peek_msg_type(const std::vector<uint8_t>& frame, bool& ok) {
     if (frame.size() < 2) {
         ok = false;
@@ -233,6 +227,7 @@ std::vector<uint8_t> serialize(const HandshakeHelloMsg& m) {
     w.write_bool(m.has_mac);
     w.write_bytes(m.mac.data(), 6);
     w.write_blob(m.ecdh_public_blob);
+    w.write_blob(m.identity_public_blob);
     write_monitors(w, m.monitors);
     return w.take();
 }
@@ -252,14 +247,17 @@ bool deserialize(const uint8_t* data, size_t len, HandshakeHelloMsg& out) {
            r.read_bool(out.has_mac) &&
            r.read_bytes(out.mac.data(), 6) &&
            r.read_blob(out.ecdh_public_blob, 4096) &&
+           r.read_blob(out.identity_public_blob, 4096) &&
            read_monitors(r, out.monitors);
 }
 
 std::vector<uint8_t> serialize(const HandshakeVerifyMsg& m) {
-    ByteWriter w(96);
+    ByteWriter w(256);
     w.write_u16(static_cast<uint16_t>(MsgType::HandshakeVerify));
     w.write_string(m.peer_id);
+    w.write_bool(m.has_pin_proof);
     w.write_bytes(m.pin_proof.data(), 32);
+    w.write_blob(m.ecdsa_signature);
     return w.take();
 }
 
@@ -267,13 +265,17 @@ bool deserialize(const uint8_t* data, size_t len, HandshakeVerifyMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::HandshakeVerify, ok);
     if (!ok) return false;
-    return r.read_string(out.peer_id, 64) && r.read_bytes(out.pin_proof.data(), 32);
+    return r.read_string(out.peer_id, 64) &&
+           r.read_bool(out.has_pin_proof) &&
+           r.read_bytes(out.pin_proof.data(), 32) &&
+           r.read_blob(out.ecdsa_signature, 2048);
 }
 
 std::vector<uint8_t> serialize(const HandshakeResultMsg& m) {
     ByteWriter w(64);
     w.write_u16(static_cast<uint16_t>(MsgType::HandshakeResult));
     w.write_bool(m.accepted);
+    w.write_bool(m.key_mismatch);
     w.write_string(m.reason);
     return w.take();
 }
@@ -282,17 +284,18 @@ bool deserialize(const uint8_t* data, size_t len, HandshakeResultMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::HandshakeResult, ok);
     if (!ok) return false;
-    return r.read_bool(out.accepted) && r.read_string(out.reason, 512);
+    return r.read_bool(out.accepted) && r.read_bool(out.key_mismatch) && r.read_string(out.reason, 512);
 }
 
 std::vector<uint8_t> serialize(const MouseMoveAbsMsg& m) {
-    ByteWriter w(32);
+    ByteWriter w(36);
     w.write_u16(static_cast<uint16_t>(MsgType::MouseMoveAbs));
     w.write_u32(m.seq);
     w.write_f32(m.norm_x);
     w.write_f32(m.norm_y);
     w.write_i32(m.target_x);
     w.write_i32(m.target_y);
+    w.write_bool(m.has_pixel_coords);
     w.write_u64(m.timestamp_us);
     return w.take();
 }
@@ -301,7 +304,8 @@ bool deserialize(const uint8_t* data, size_t len, MouseMoveAbsMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::MouseMoveAbs, ok);
     return ok && r.read_u32(out.seq) && r.read_f32(out.norm_x) && r.read_f32(out.norm_y) &&
-           r.read_i32(out.target_x) && r.read_i32(out.target_y) && r.read_u64(out.timestamp_us);
+           r.read_i32(out.target_x) && r.read_i32(out.target_y) &&
+           r.read_bool(out.has_pixel_coords) && r.read_u64(out.timestamp_us);
 }
 
 std::vector<uint8_t> serialize(const MouseMoveRelMsg& m) {
@@ -380,6 +384,22 @@ bool deserialize(const uint8_t* data, size_t len, LockKeysStateMsg& out) {
     bool ok = false;
     auto r = start_read(data, len, MsgType::LockKeysState, ok);
     return ok && r.read_bool(out.caps_lock) && r.read_bool(out.num_lock) && r.read_bool(out.scroll_lock);
+}
+
+std::vector<uint8_t> serialize(const TouchpadGestureMsg& m) {
+    ByteWriter w(4);
+    w.write_u16(static_cast<uint16_t>(MsgType::TouchpadGesture));
+    w.write_u8(static_cast<uint8_t>(m.gesture));
+    return w.take();
+}
+
+bool deserialize(const uint8_t* data, size_t len, TouchpadGestureMsg& out) {
+    bool ok = false;
+    auto r = start_read(data, len, MsgType::TouchpadGesture, ok);
+    uint8_t g = 0;
+    if (!ok || !r.read_u8(g)) return false;
+    out.gesture = static_cast<TouchpadGestureType>(g);
+    return true;
 }
 
 std::vector<uint8_t> serialize(const FocusEnterMsg& m) {

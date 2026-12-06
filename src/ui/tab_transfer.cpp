@@ -11,16 +11,16 @@ void UiWindow::render_tab_transfer() {
     const auto peers = app_.peer_manager().peers();
     bool changed = false;
 
-    ImGui::SeparatorText("Clipboard Synchronization");
+    ImGui::SeparatorText("Clipboard Synchronization (WIC Lossless PNG + Alpha)");
     changed |= ImGui::Checkbox("Sync Text Clipboard", &cfg.transfer.sync_clipboard);
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Sync Images (DIB)", &cfg.transfer.sync_images);
+    changed |= ImGui::Checkbox("Sync Images (WIC PNG / Alpha)", &cfg.transfer.sync_images);
     ImGui::SameLine();
     changed |= ImGui::Checkbox("Sync HTML / RTF", &cfg.transfer.sync_html_rtf);
 
     changed |= ImGui::Checkbox("Sync File Copy/Paste (Ctrl+C -> Ctrl+V)", &cfg.transfer.sync_files_copy_paste);
     ImGui::SameLine();
-    changed |= ImGui::Checkbox("Edge Drag & Drop", &cfg.transfer.drag_drop_enabled);
+    changed |= ImGui::Checkbox("OLE Edge Drag & Drop (2px Border Strips)", &cfg.transfer.drag_drop_enabled);
 
     int max_clip = static_cast<int>(cfg.transfer.max_auto_clipboard_mb);
     ImGui::SetNextItemWidth(180.0f);

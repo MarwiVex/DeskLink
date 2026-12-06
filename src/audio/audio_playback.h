@@ -18,13 +18,15 @@ struct PeerAudioPlaybackStats {
     float vu_left = 0.0f;
     float vu_right = 0.0f;
     double jitter_depth_ms = 0.0;
+    double wasapi_period_ms = 10.0;
     uint64_t underruns = 0;
 };
 
 /**
- * Event-driven WASAPI multi-peer audio mixer & renderer.
- * Supports per-peer gain, mute, live VU meters, Auto-Ducking (Follow-Focus),
- * and device selection (including VB-Cable virtual audio devices for remote mic).
+ * Event-driven WASAPI multi-peer audio mixer & renderer:
+ * - Supports Shared and Exclusive mode (with Shared fallback)
+ * - Supports 48 / 96 kHz and 16 / 24-bit output
+ * - Per-peer gain, mute, VU meters, Auto-Ducking, and VB-Cable detection
  */
 class AudioPlayback {
 public:
@@ -33,37 +35,46 @@ public:
 
     static std::vector<AudioDeviceItem> enumerate_render_devices();
 
-    bool start(const std::string& device_id = "");
+    bool start(const std::string& device_id = "",
+               uint32_t sample_rate = 48000,
+               uint8_t bit_depth = 16,
+               bool exclusive_mode = false);
     void stop();
 
-    void set_device(const std::string& device_id);
     void set_initial_jitter_ms(uint32_t ms);
     void set_auto_ducking(bool enabled, float factor);
     void set_focused_peer(const PeerId& peer_id);
 
     void set_peer_mix(const PeerId& peer_id, float gain, bool muted);
-    void push_peer_pcm(const PeerId& peer_id, const float* interleaved_48k_stereo, size_t frames_per_ch);
+    void push_peer_pcm(const PeerId& peer_id, const float* interleaved_stereo,
+                       size_t frames_per_ch, uint32_t stream_sample_rate = 48000);
     void remove_peer(const PeerId& peer_id);
 
     PeerAudioPlaybackStats get_peer_stats(const PeerId& peer_id) const;
+    double wasapi_period_ms() const { return wasapi_period_ms_.load(std::memory_order_relaxed); }
 
 private:
     struct PeerChannel {
         AudioJitterBuffer jitter;
+        uint32_t rate = 48000;
         float gain = 1.0f;
         bool muted = false;
         float vu_l = 0.0f;
         float vu_r = 0.0f;
-        explicit PeerChannel(uint32_t j_ms) : jitter(kAudioSampleRate, kAudioChannels, j_ms) {}
+        PeerChannel(uint32_t sr, uint32_t j_ms) : jitter(sr, kAudioChannels, j_ms), rate(sr) {}
     };
 
     void playback_thread_proc();
-    std::shared_ptr<PeerChannel> get_or_create_channel(const PeerId& peer_id);
+    std::shared_ptr<PeerChannel> get_or_create_channel(const PeerId& peer_id, uint32_t stream_rate);
 
     std::string device_id_;
-    std::atomic<uint32_t> initial_jitter_ms_{10};
+    uint32_t target_sample_rate_ = 48000;
+    uint8_t target_bit_depth_ = 16;
+    bool exclusive_mode_ = false;
+    std::atomic<uint32_t> initial_jitter_ms_{20};
     std::atomic<bool> auto_ducking_{false};
     std::atomic<float> ducking_factor_{0.25f};
+    std::atomic<double> wasapi_period_ms_{10.0};
 
     mutable std::mutex focus_mutex_;
     PeerId focused_peer_;

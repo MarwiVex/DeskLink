@@ -12,6 +12,7 @@
 #include "common/win_utils.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 namespace desklink {
@@ -68,13 +69,52 @@ void InputHook::set_remote_capture(bool active, int32_t anchor_x, int32_t anchor
     remote_capture_.store(active, std::memory_order_release);
 }
 
-bool InputHook::check_hotkey_match(uint16_t vk, bool down, bool& out_consume) {
-    out_consume = false;
+void InputHook::start_hotkey_capture(HotkeyCaptureCallback cb) {
+    std::lock_guard<std::mutex> lock(bind_mutex_);
+    bind_cb_ = std::move(cb);
+    binding_active_.store(true, std::memory_order_release);
+}
+
+void InputHook::cancel_hotkey_capture() {
+    HotkeyCaptureCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(bind_mutex_);
+        if (binding_active_.exchange(false, std::memory_order_acq_rel)) {
+            cb = std::move(bind_cb_);
+        }
+    }
+    if (cb) cb(false, {});
+}
+
+bool InputHook::classify_touchpad_swipe(int finger_count, float dx, float dy, TouchpadGestureType& out_gesture) {
+    constexpr float kSwipeThresh = 32.0f;
+    if (finger_count < 3) return false;
+    if (std::abs(dx) < kSwipeThresh && std::abs(dy) < kSwipeThresh) return false;
+
+    if (finger_count >= 4) {
+        out_gesture = TouchpadGestureType::FourFingerSwitch;
+        return true;
+    }
+    if (std::abs(dy) >= std::abs(dx)) {
+        out_gesture = (dy < 0.0f) ? TouchpadGestureType::ThreeFingerUp : TouchpadGestureType::ThreeFingerDown;
+    } else {
+        out_gesture = (dx < 0.0f) ? TouchpadGestureType::ThreeFingerLeft : TouchpadGestureType::ThreeFingerRight;
+    }
+    return true;
+}
+
+uint32_t InputHook::current_modifiers() const {
     uint32_t mods = 0;
     if (mod_alt_.load(std::memory_order_relaxed)) mods |= MOD_ALT;
     if (mod_ctrl_.load(std::memory_order_relaxed)) mods |= MOD_CONTROL;
     if (mod_shift_.load(std::memory_order_relaxed)) mods |= MOD_SHIFT;
     if (mod_win_.load(std::memory_order_relaxed)) mods |= MOD_WIN;
+    return mods;
+}
+
+bool InputHook::check_hotkey_match(uint16_t vk, bool down, bool& out_consume) {
+    out_consume = false;
+    const uint32_t mods = current_modifiers();
 
     InputSettings s;
     {
@@ -138,6 +178,32 @@ LRESULT CALLBACK InputHook::ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam
         return CallNextHookEx(nullptr, code, wparam, lparam);
     }
 
+    // Handle interactive hotkey binding for XButton1/2
+    if (self->binding_active_.load(std::memory_order_acquire) && wparam == WM_XBUTTONDOWN) {
+        const WORD xbtn = HIWORD(ms->mouseData);
+        const uint32_t vk = (xbtn == XBUTTON2) ? VK_XBUTTON2 : VK_XBUTTON1;
+        HotkeyBinding hb{self->current_modifiers(), vk};
+        HotkeyCaptureCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(self->bind_mutex_);
+            if (self->binding_active_.exchange(false, std::memory_order_acq_rel)) {
+                cb = std::move(self->bind_cb_);
+            }
+        }
+        if (cb) cb(true, hb);
+        return 1;
+    }
+
+    // Check side mouse buttons against hotkey bindings
+    if (wparam == WM_XBUTTONDOWN || wparam == WM_XBUTTONUP) {
+        const WORD xbtn = HIWORD(ms->mouseData);
+        const uint16_t vk = (xbtn == XBUTTON2) ? VK_XBUTTON2 : VK_XBUTTON1;
+        bool consume = false;
+        if (self->check_hotkey_match(vk, wparam == WM_XBUTTONDOWN, consume) && consume) {
+            return 1;
+        }
+    }
+
     const bool capturing = self->remote_capture_.load(std::memory_order_acquire);
     const uint64_t ts = qpc_now_us();
 
@@ -147,7 +213,7 @@ LRESULT CALLBACK InputHook::ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam
     switch (wparam) {
     case WM_MOUSEMOVE: {
         if (capturing) {
-            return 1; // Raw Input (WM_INPUT) handles unclamped remote deltas
+            return 1; // Unclamped WM_INPUT Raw Input provides remote deltas
         }
         ev.kind = CapturedEventKind::MouseMoveLL;
         ev.x = ms->pt.x;
@@ -191,7 +257,7 @@ LRESULT CALLBACK InputHook::ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam
         if (!capturing) break;
         ev.kind = CapturedEventKind::MouseWheel;
         ev.horizontal = (wparam == WM_MOUSEHWHEEL);
-        ev.wheel_delta = static_cast<int16_t>(HIWORD(ms->mouseData));
+        ev.wheel_delta = static_cast<int16_t>(HIWORD(ms->mouseData)); // Preserves sub-120 smooth deltas
         self->queue_.push(ev);
         SetEvent(static_cast<HANDLE>(self->wake_event_));
         return 1;
@@ -217,14 +283,33 @@ LRESULT CALLBACK InputHook::ll_key_proc(int code, WPARAM wparam, LPARAM lparam) 
     const bool down = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
     const uint16_t vk = static_cast<uint16_t>(kb->vkCode);
 
+    const bool is_mod = (vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_CONTROL ||
+                         vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU ||
+                         vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_SHIFT ||
+                         vk == VK_LWIN || vk == VK_RWIN);
+
     if (vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_CONTROL) self->mod_ctrl_.store(down, std::memory_order_relaxed);
     if (vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU) self->mod_alt_.store(down, std::memory_order_relaxed);
     if (vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_SHIFT) self->mod_shift_.store(down, std::memory_order_relaxed);
     if (vk == VK_LWIN || vk == VK_RWIN) self->mod_win_.store(down, std::memory_order_relaxed);
 
+    // Interactive hotkey binding mode
+    if (self->binding_active_.load(std::memory_order_acquire) && down && !is_mod) {
+        const bool accepted = (vk != VK_ESCAPE);
+        HotkeyBinding hb{self->current_modifiers(), accepted ? vk : 0u};
+        HotkeyCaptureCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(self->bind_mutex_);
+            if (self->binding_active_.exchange(false, std::memory_order_acq_rel)) {
+                cb = std::move(self->bind_cb_);
+            }
+        }
+        if (cb) cb(accepted, hb);
+        return 1;
+    }
+
     const bool capturing = self->remote_capture_.load(std::memory_order_acquire);
 
-    // Check hotkeys directly; only swallow if matched and consumed
     bool consume = false;
     if (self->check_hotkey_match(vk, down, consume) && consume) {
         return 1;
@@ -249,16 +334,22 @@ LRESULT CALLBACK InputHook::ll_key_proc(int code, WPARAM wparam, LPARAM lparam) 
 LRESULT CALLBACK InputHook::raw_wnd_proc(void* hwnd_ptr, unsigned int msg, uintptr_t wparam, intptr_t lparam) {
     HWND hwnd = static_cast<HWND>(hwnd_ptr);
     auto* self = instance_;
+
+    // Track Precision Touchpad multi-finger swipes via HID / WM_POINTER when remote capture is active
+    static uint64_t s_last_gesture_us = 0;
+    static float s_hid_dx = 0.0f;
+    static float s_hid_dy = 0.0f;
+    static int s_hid_fingers = 0;
+
     if (msg == WM_INPUT && self && self->remote_capture_.load(std::memory_order_acquire)) {
         UINT sz = 0;
         GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
-        if (sz > 0 && sz <= 256) {
-            uint8_t buf[256]{};
+        if (sz > 0 && sz <= 512) {
+            uint8_t buf[512]{};
             if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
                 const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
                 if (raw->header.dwType == RIM_TYPEMOUSE) {
                     const RAWMOUSE& rm = raw->data.mouse;
-                    // Ignore absolute synthesized mouse inputs or zero deltas
                     if ((rm.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (rm.lLastX != 0 || rm.lLastY != 0)) {
                         CapturedEvent ev{};
                         ev.kind = CapturedEventKind::MouseRawDelta;
@@ -267,6 +358,36 @@ LRESULT CALLBACK InputHook::raw_wnd_proc(void* hwnd_ptr, unsigned int msg, uintp
                         ev.dy = rm.lLastY;
                         self->queue_.push(ev);
                         SetEvent(static_cast<HANDLE>(self->wake_event_));
+                    }
+                } else if (raw->header.dwType == RIM_TYPEHID && self->settings_.touchpad_gestures_enabled) {
+                    // Heuristic multi-contact PTP report analysis (contact count in byte 1/2, delta in X/Y)
+                    const auto& hid = raw->data.hid;
+                    if (hid.dwSizeHid >= 8 && hid.dwCount >= 1) {
+                        const uint8_t contact_cnt = hid.bRawData[1] & 0x0F;
+                        if (contact_cnt >= 3 && contact_cnt <= 5) {
+                            const int16_t raw_x = static_cast<int16_t>(hid.bRawData[2] | (hid.bRawData[3] << 8));
+                            const int16_t raw_y = static_cast<int16_t>(hid.bRawData[4] | (hid.bRawData[5] << 8));
+                            s_hid_fingers = contact_cnt;
+                            s_hid_dx += static_cast<float>(raw_x) * 0.02f;
+                            s_hid_dy += static_cast<float>(raw_y) * 0.02f;
+                            const uint64_t now = qpc_now_us();
+                            TouchpadGestureType g{};
+                            if ((now - s_last_gesture_us > 450'000ULL) &&
+                                classify_touchpad_swipe(s_hid_fingers, s_hid_dx, s_hid_dy, g)) {
+                                s_last_gesture_us = now;
+                                s_hid_dx = s_hid_dy = 0.0f;
+                                s_hid_fingers = 0;
+                                CapturedEvent gev{};
+                                gev.kind = CapturedEventKind::TouchpadGesture;
+                                gev.timestamp_us = now;
+                                gev.gesture = g;
+                                self->queue_.push(gev);
+                                SetEvent(static_cast<HANDLE>(self->wake_event_));
+                            }
+                        } else {
+                            s_hid_dx = s_hid_dy = 0.0f;
+                            s_hid_fingers = 0;
+                        }
                     }
                 }
             }
@@ -288,12 +409,18 @@ void InputHook::hook_thread_proc() {
 
     HWND raw_hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
     if (raw_hwnd) {
-        RAWINPUTDEVICE rid{};
-        rid.usUsagePage = 0x01; // Generic Desktop
-        rid.usUsage = 0x02;     // Mouse
-        rid.dwFlags = RIDEV_INPUTSINK;
-        rid.hwndTarget = raw_hwnd;
-        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+        RAWINPUTDEVICE rids[2]{};
+        // Mouse Raw Input
+        rids[0].usUsagePage = 0x01;
+        rids[0].usUsage = 0x02;
+        rids[0].dwFlags = RIDEV_INPUTSINK;
+        rids[0].hwndTarget = raw_hwnd;
+        // Precision Touchpad HID Raw Input
+        rids[1].usUsagePage = 0x0D;
+        rids[1].usUsage = 0x05;
+        rids[1].dwFlags = RIDEV_INPUTSINK;
+        rids[1].hwndTarget = raw_hwnd;
+        RegisterRawInputDevices(rids, 2, sizeof(RAWINPUTDEVICE));
     }
 
     HHOOK mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, reinterpret_cast<HOOKPROC>(ll_mouse_proc), nullptr, 0);
@@ -419,6 +546,12 @@ void InputHook::dispatch_thread_proc() {
                 flush_moves();
                 if (callbacks_.on_key) {
                     callbacks_.on_key(ev.vk_code, ev.scan_code, ev.down, ev.extended);
+                }
+                break;
+            case CapturedEventKind::TouchpadGesture:
+                flush_moves();
+                if (callbacks_.on_touchpad_gesture) {
+                    callbacks_.on_touchpad_gesture(ev.gesture);
                 }
                 break;
             }

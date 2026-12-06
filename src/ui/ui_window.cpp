@@ -284,6 +284,23 @@ int UiWindow::run(bool start_minimized) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
+
+    // Load Segoe UI typography with Latin Extended glyphs (accents/ñ), fallback to ProggyClean
+    static const ImWchar latin_ranges[] = {
+        0x0020, 0x00FF, // Basic Latin + Latin Supplement
+        0x0100, 0x017F, // Latin Extended-A
+        0x2013, 0x2026, // Dashes, ellipsis
+        0,
+    };
+    const wchar_t* segoe_path = L"C:\\Windows\\Fonts\\segoeui.ttf";
+    if (GetFileAttributesW(segoe_path) != INVALID_FILE_ATTRIBUTES) {
+        if (!io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.5f, nullptr, latin_ranges)) {
+            io.Fonts->AddFontDefault();
+        }
+    } else {
+        io.Fonts->AddFontDefault();
+    }
+
     apply_dark_theme();
 
     ImGui_ImplWin32_Init(hwnd);

@@ -43,10 +43,9 @@ void TopologyEngine::upsert_peer(const PeerId& id, const std::string& hostname,
             max_right = std::max(max_right, r.cx + r.cw);
         }
         if (existing.peer_id == id) {
-            // Update existing
             for (auto& pl : layouts_) {
                 if (pl.peer_id == id) {
-                    pl.hostname = hostname;
+                    if (!hostname.empty()) pl.hostname = hostname;
                     if (!monitors.empty()) pl.monitors = monitors;
                     return;
                 }
@@ -57,7 +56,7 @@ void TopologyEngine::upsert_peer(const PeerId& id, const std::string& hostname,
     PeerLayout pl;
     pl.peer_id = id;
     pl.hostname = hostname;
-    pl.canvas_x = layouts_.empty() ? 0.0f : (max_right + 40.0f);
+    pl.canvas_x = layouts_.empty() ? 0.0f : max_right;
     pl.canvas_y = 0.0f;
     pl.monitors = monitors.empty() ? std::vector<MonitorRect>{MonitorRect{}} : monitors;
     layouts_.push_back(std::move(pl));
@@ -109,6 +108,185 @@ void TopologyEngine::set_peer_position(const PeerId& id, float canvas_x, float c
     }
 }
 
+std::pair<float, float> TopologyEngine::snap_peer_position(
+    const PeerId& id, float raw_x, float raw_y, float snap_threshold) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const PeerLayout* target = nullptr;
+    for (const auto& pl : layouts_) {
+        if (pl.peer_id == id) { target = &pl; break; }
+    }
+    if (!target) return {raw_x, raw_y};
+
+    PeerLayout temp = *target;
+    temp.canvas_x = raw_x;
+    temp.canvas_y = raw_y;
+    const auto moving_rects = build_canvas_rects_unlocked(temp);
+
+    std::vector<CanvasMonitorRect> static_rects;
+    for (const auto& pl : layouts_) {
+        if (pl.peer_id == id) continue;
+        auto rects = build_canvas_rects_unlocked(pl);
+        static_rects.insert(static_rects.end(), rects.begin(), rects.end());
+    }
+    if (static_rects.empty() || moving_rects.empty()) return {raw_x, raw_y};
+
+    float best_dx = 0.0f;
+    float best_dy = 0.0f;
+    float min_abs_dx = snap_threshold + 1.0f;
+    float min_abs_dy = snap_threshold + 1.0f;
+
+    for (const auto& m : moving_rects) {
+        const float m_l = m.cx, m_r = m.cx + m.cw;
+        const float m_t = m.cy, m_b = m.cy + m.ch;
+        for (const auto& s : static_rects) {
+            const float s_l = s.cx, s_r = s.cx + s.cw;
+            const float s_t = s.cy, s_b = s.cy + s.ch;
+
+            const bool y_overlap = (m_b >= s_t - snap_threshold) && (m_t <= s_b + snap_threshold);
+            const bool x_overlap = (m_r >= s_l - snap_threshold) && (m_l <= s_r + snap_threshold);
+
+            if (y_overlap) {
+                const float x_candidates[4] = {
+                    s_r - m_l, // Snap moving left to static right
+                    s_l - m_r, // Snap moving right to static left
+                    s_l - m_l, // Align left edges (when stacked vertically)
+                    s_r - m_r  // Align right edges
+                };
+                for (float d : x_candidates) {
+                    if (std::abs(d) < min_abs_dx) {
+                        min_abs_dx = std::abs(d);
+                        best_dx = d;
+                    }
+                }
+            }
+            if (x_overlap) {
+                const float y_candidates[4] = {
+                    s_b - m_t, // Snap moving top to static bottom
+                    s_t - m_b, // Snap moving bottom to static top
+                    s_t - m_t, // Align top edges (when side-by-side)
+                    s_b - m_b  // Align bottom edges
+                };
+                for (float d : y_candidates) {
+                    if (std::abs(d) < min_abs_dy) {
+                        min_abs_dy = std::abs(d);
+                        best_dy = d;
+                    }
+                }
+            }
+        }
+    }
+
+    const float out_x = (min_abs_dx <= snap_threshold) ? (raw_x + best_dx) : raw_x;
+    const float out_y = (min_abs_dy <= snap_threshold) ? (raw_y + best_dy) : raw_y;
+    return {out_x, out_y};
+}
+
+std::vector<SharedEdgeSegment> TopologyEngine::active_shared_edges(float gap_tolerance) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<SharedEdgeSegment> segments;
+    std::vector<CanvasMonitorRect> all;
+    for (const auto& pl : layouts_) {
+        auto rects = build_canvas_rects_unlocked(pl);
+        all.insert(all.end(), rects.begin(), rects.end());
+    }
+
+    for (size_t i = 0; i < all.size(); ++i) {
+        const auto& a = all[i];
+        const float a_l = a.cx, a_r = a.cx + a.cw;
+        const float a_t = a.cy, a_b = a.cy + a.ch;
+
+        for (size_t j = 0; j < all.size(); ++j) {
+            if (all[j].peer_id == a.peer_id) continue;
+            const auto& b = all[j];
+            const float b_l = b.cx, b_r = b.cx + b.cw;
+            const float b_t = b.cy, b_b = b.cy + b.ch;
+
+            // Check Right edge of A touching Left edge of B
+            if (b_l >= a_r - 24.0f && b_l <= a_r + gap_tolerance) {
+                const float y1 = std::max(a_t, b_t);
+                const float y2 = std::min(a_b, b_b);
+                if (y2 > y1 + 8.0f) {
+                    SharedEdgeSegment seg;
+                    seg.from_peer = a.peer_id;
+                    seg.to_peer = b.peer_id;
+                    seg.dir = EdgeDirection::Right;
+                    seg.cx1 = a_r; seg.cy1 = y1;
+                    seg.cx2 = a_r; seg.cy2 = y2;
+                    const float v1 = std::clamp((y1 - a_t) / std::max(1.0f, a.ch), 0.0f, 1.0f);
+                    const float v2 = std::clamp((y2 - a_t) / std::max(1.0f, a.ch), 0.0f, 1.0f);
+                    seg.os_x1 = a.os_rect.x + a.os_rect.width - 2;
+                    seg.os_x2 = a.os_rect.x + a.os_rect.width;
+                    seg.os_y1 = a.os_rect.y + static_cast<int32_t>(v1 * a.os_rect.height);
+                    seg.os_y2 = a.os_rect.y + static_cast<int32_t>(v2 * a.os_rect.height);
+                    segments.push_back(std::move(seg));
+                }
+            }
+            // Check Left edge of A touching Right edge of B
+            if (b_r <= a_l + 24.0f && b_r >= a_l - gap_tolerance) {
+                const float y1 = std::max(a_t, b_t);
+                const float y2 = std::min(a_b, b_b);
+                if (y2 > y1 + 8.0f) {
+                    SharedEdgeSegment seg;
+                    seg.from_peer = a.peer_id;
+                    seg.to_peer = b.peer_id;
+                    seg.dir = EdgeDirection::Left;
+                    seg.cx1 = a_l; seg.cy1 = y1;
+                    seg.cx2 = a_l; seg.cy2 = y2;
+                    const float v1 = std::clamp((y1 - a_t) / std::max(1.0f, a.ch), 0.0f, 1.0f);
+                    const float v2 = std::clamp((y2 - a_t) / std::max(1.0f, a.ch), 0.0f, 1.0f);
+                    seg.os_x1 = a.os_rect.x;
+                    seg.os_x2 = a.os_rect.x + 2;
+                    seg.os_y1 = a.os_rect.y + static_cast<int32_t>(v1 * a.os_rect.height);
+                    seg.os_y2 = a.os_rect.y + static_cast<int32_t>(v2 * a.os_rect.height);
+                    segments.push_back(std::move(seg));
+                }
+            }
+            // Check Bottom edge of A touching Top edge of B
+            if (b_t >= a_b - 24.0f && b_t <= a_b + gap_tolerance) {
+                const float x1 = std::max(a_l, b_l);
+                const float x2 = std::min(a_r, b_r);
+                if (x2 > x1 + 8.0f) {
+                    SharedEdgeSegment seg;
+                    seg.from_peer = a.peer_id;
+                    seg.to_peer = b.peer_id;
+                    seg.dir = EdgeDirection::Bottom;
+                    seg.cx1 = x1; seg.cy1 = a_b;
+                    seg.cx2 = x2; seg.cy2 = a_b;
+                    const float u1 = std::clamp((x1 - a_l) / std::max(1.0f, a.cw), 0.0f, 1.0f);
+                    const float u2 = std::clamp((x2 - a_l) / std::max(1.0f, a.cw), 0.0f, 1.0f);
+                    seg.os_x1 = a.os_rect.x + static_cast<int32_t>(u1 * a.os_rect.width);
+                    seg.os_x2 = a.os_rect.x + static_cast<int32_t>(u2 * a.os_rect.width);
+                    seg.os_y1 = a.os_rect.y + a.os_rect.height - 2;
+                    seg.os_y2 = a.os_rect.y + a.os_rect.height;
+                    segments.push_back(std::move(seg));
+                }
+            }
+            // Check Top edge of A touching Bottom edge of B
+            if (b_b <= a_t + 24.0f && b_b >= a_t - gap_tolerance) {
+                const float x1 = std::max(a_l, b_l);
+                const float x2 = std::min(a_r, b_r);
+                if (x2 > x1 + 8.0f) {
+                    SharedEdgeSegment seg;
+                    seg.from_peer = a.peer_id;
+                    seg.to_peer = b.peer_id;
+                    seg.dir = EdgeDirection::Top;
+                    seg.cx1 = x1; seg.cy1 = a_t;
+                    seg.cx2 = x2; seg.cy2 = a_t;
+                    const float u1 = std::clamp((x1 - a_l) / std::max(1.0f, a.cw), 0.0f, 1.0f);
+                    const float u2 = std::clamp((x2 - a_l) / std::max(1.0f, a.cw), 0.0f, 1.0f);
+                    seg.os_x1 = a.os_rect.x + static_cast<int32_t>(u1 * a.os_rect.width);
+                    seg.os_x2 = a.os_rect.x + static_cast<int32_t>(u2 * a.os_rect.width);
+                    seg.os_y1 = a.os_rect.y;
+                    seg.os_y2 = a.os_rect.y + 2;
+                    segments.push_back(std::move(seg));
+                }
+            }
+        }
+    }
+    return segments;
+}
+
 void TopologyEngine::set_peer_sensitivity(const PeerId& id, float sensitivity) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& pl : layouts_) {
@@ -132,8 +310,6 @@ std::vector<CanvasMonitorRect> TopologyEngine::build_canvas_rects_unlocked(const
     if (pl.monitors.empty()) return out;
 
     const DesktopBounds bounds = compute_desktop_bounds(pl.monitors);
-    // Anchor group relative to bounding box top-left and compensate each monitor's DPI
-    // while keeping relative offsets coherent.
     float base_dpi = 96.0f;
     for (const auto& m : pl.monitors) {
         if (m.primary) {
@@ -181,7 +357,6 @@ const MonitorRect* TopologyEngine::find_monitor_at_os_unlocked(const PeerLayout&
             return &m;
         }
     }
-    // Nearest monitor fallback
     const MonitorRect* best = nullptr;
     int64_t best_dist = std::numeric_limits<int64_t>::max();
     for (const auto& m : pl.monitors) {
@@ -230,7 +405,6 @@ EdgeTransitionResult TopologyEngine::find_neighbor_on_canvas_unlocked(
     if (candidates.empty()) return res;
 
     auto score_rect = [&](const CanvasMonitorRect& r, bool is_wrap, float& out_dist, float& hit_x, float& hit_y) -> bool {
-        // Compute orthogonal overlap/distance and directional gap
         const float r_left = r.cx;
         const float r_right = r.cx + r.cw;
         const float r_top = r.cy;
@@ -269,14 +443,13 @@ EdgeTransitionResult TopologyEngine::find_neighbor_on_canvas_unlocked(
             }
             return false;
         } else {
-            // Wrap around to the farthest opposite monitor
             if (dir == EdgeDir::Right) {
-                out_dist = r_left; // minimize r_left
+                out_dist = r_left;
                 hit_x = r_left + 4.0f;
                 hit_y = std::clamp(from_cy, r_top + 4.0f, r_bottom - 4.0f);
                 return true;
             } else if (dir == EdgeDir::Left) {
-                out_dist = -r_right; // maximize r_right
+                out_dist = -r_right;
                 hit_x = r_right - 4.0f;
                 hit_y = std::clamp(from_cy, r_top + 4.0f, r_bottom - 4.0f);
                 return true;
@@ -323,7 +496,6 @@ EdgeTransitionResult TopologyEngine::find_neighbor_on_canvas_unlocked(
 
     if (!best) return res;
 
-    // Convert canvas hit point back to target monitor OS coordinates
     const float u = std::clamp((best_hx - best->cx) / std::max(1.0f, best->cw), 0.0f, 1.0f);
     const float v = std::clamp((best_hy - best->cy) / std::max(1.0f, best->ch), 0.0f, 1.0f);
 
@@ -364,7 +536,6 @@ EdgeTransitionResult TopologyEngine::evaluate_crossing(
     const int32_t nx = os_x + dx;
     const int32_t ny = os_y + dy;
 
-    // If (nx, ny) lands inside another monitor of the SAME PC, do not cross peers
     for (const auto& m : active_layout->monitors) {
         if (nx >= m.x && nx < m.x + m.width && ny >= m.y && ny < m.y + m.height) {
             pending_dir_ = EdgeDir::None;
@@ -399,7 +570,6 @@ EdgeTransitionResult TopologyEngine::evaluate_crossing(
         return empty;
     }
 
-    // Check if there is actually a neighbor before enforcing delay/resistance
     const auto canvas_rects = build_canvas_rects_unlocked(*active_layout);
     const CanvasMonitorRect* active_cm = nullptr;
     for (const auto& cr : canvas_rects) {
@@ -420,7 +590,6 @@ EdgeTransitionResult TopologyEngine::evaluate_crossing(
         return empty;
     }
 
-    // Edge resistance (delay + push px)
     if (pending_dir_ != dir) {
         pending_dir_ = dir;
         pending_start_us_ = now_us;

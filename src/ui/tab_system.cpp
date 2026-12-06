@@ -10,11 +10,12 @@ namespace desklink {
 void UiWindow::render_tab_system() {
     auto cfg = app_.config_copy();
 
-    ImGui::SeparatorText("Windows Integration & Privileges");
+    ImGui::SeparatorText("Windows Integration & Privileges (Service + Session Agent)");
     ImGui::Text("Process Elevated: %s | Service Installed: %s | Service Running: %s",
                 is_process_elevated() ? "YES" : "NO",
                 WinService::is_installed() ? "YES" : "NO",
                 WinService::is_running() ? "YES" : "NO");
+    ImGui::TextDisabled("When installed, DeskLinkService spawns Session Agent (--agent) into the active desktop for UAC & Winlogon Lock Screen control.");
 
     if (ImGui::Button("Install & Start Windows Service (UAC / Lock Screen)")) {
         std::string err;

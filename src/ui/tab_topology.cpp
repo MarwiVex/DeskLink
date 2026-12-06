@@ -10,18 +10,24 @@
 namespace desklink {
 
 void UiWindow::render_tab_topology() {
-    const auto cfg = app_.config_copy();
+    auto cfg = app_.config_copy();
     const auto peers = app_.peer_manager().peers();
     const auto canvas_mons = app_.topology().all_canvas_monitors();
+    const auto shared_edges = app_.topology().active_shared_edges();
     const PeerId focus = app_.active_focus_peer();
 
     ImGui::TextWrapped("Drag each PC's monitor group freely to match your physical desk layout (left/right/above/below/staggered). Multi-monitor & DPI differences are compensated automatically.");
+    ImGui::SetNextItemWidth(220.0f);
     ImGui::SliderFloat("Canvas Zoom", &state_.canvas_zoom, 0.06f, 0.35f, "%.2fx");
     ImGui::SameLine();
     if (ImGui::Button("Reset View")) {
         state_.canvas_zoom = 0.14f;
         state_.canvas_pan_x = 120.0f;
         state_.canvas_pan_y = 90.0f;
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Magnetic Snap (Hold Alt to bypass)", &cfg.input.magnetic_snap_enabled)) {
+        app_.update_config(cfg);
     }
 
     const ImVec2 canvas_p0 = ImGui::GetCursorScreenPos();
@@ -56,6 +62,9 @@ void UiWindow::render_tab_topology() {
     }
 
     static PeerId dragging_peer;
+    static float drag_raw_x = 0.0f;
+    static float drag_raw_y = 0.0f;
+
     if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         dragging_peer.clear();
         const float mx = (io.MousePos.x - canvas_p0.x - state_.canvas_pan_x) / state_.canvas_zoom;
@@ -64,6 +73,10 @@ void UiWindow::render_tab_topology() {
             if (mx >= cm.cx && mx <= cm.cx + cm.cw && my >= cm.cy && my <= cm.cy + cm.ch) {
                 dragging_peer = cm.peer_id;
                 state_.selected_peer = cm.peer_id;
+                if (auto lay = app_.topology().get_peer_layout(dragging_peer)) {
+                    drag_raw_x = lay->canvas_x;
+                    drag_raw_y = lay->canvas_y;
+                }
                 break;
             }
         }
@@ -75,10 +88,15 @@ void UiWindow::render_tab_topology() {
         dragging_peer.clear();
     }
     if (!dragging_peer.empty() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-        if (auto lay = app_.topology().get_peer_layout(dragging_peer)) {
-            const float nx = lay->canvas_x + io.MouseDelta.x / state_.canvas_zoom;
-            const float ny = lay->canvas_y + io.MouseDelta.y / state_.canvas_zoom;
-            app_.topology().set_peer_position(dragging_peer, nx, ny);
+        drag_raw_x += io.MouseDelta.x / state_.canvas_zoom;
+        drag_raw_y += io.MouseDelta.y / state_.canvas_zoom;
+
+        const bool use_snap = cfg.input.magnetic_snap_enabled && !io.KeyAlt;
+        if (use_snap) {
+            const auto [sx, sy] = app_.topology().snap_peer_position(dragging_peer, drag_raw_x, drag_raw_y, 45.0f);
+            app_.topology().set_peer_position(dragging_peer, sx, sy);
+        } else {
+            app_.topology().set_peer_position(dragging_peer, drag_raw_x, drag_raw_y);
         }
     }
 
@@ -119,6 +137,16 @@ void UiWindow::render_tab_topology() {
         dl->AddText(ImVec2(p0.x + 6.0f, p0.y + 6.0f), IM_COL32(240, 245, 255, 255), info_buf);
     }
 
+    // Highlight active crossing edge segments with luminous cyan bar
+    for (const auto& seg : shared_edges) {
+        const ImVec2 a(canvas_p0.x + state_.canvas_pan_x + seg.cx1 * state_.canvas_zoom,
+                       canvas_p0.y + state_.canvas_pan_y + seg.cy1 * state_.canvas_zoom);
+        const ImVec2 b(canvas_p0.x + state_.canvas_pan_x + seg.cx2 * state_.canvas_zoom,
+                       canvas_p0.y + state_.canvas_pan_y + seg.cy2 * state_.canvas_zoom);
+        dl->AddLine(a, b, IM_COL32(34, 211, 238, 85), 8.0f);
+        dl->AddLine(a, b, IM_COL32(103, 232, 249, 245), 3.0f);
+    }
+
     dl->PopClipRect();
 
     // Selected peer controls footer
@@ -153,7 +181,7 @@ void UiWindow::render_tab_topology() {
             }
         }
     } else {
-        ImGui::TextDisabled("Click any monitor above to adjust sensitivity or send remote actions. Right-drag to pan, scroll to zoom.");
+        ImGui::TextDisabled("Click any monitor above to adjust sensitivity or send remote actions. Cyan glow = active crossing edges.");
     }
 }
 

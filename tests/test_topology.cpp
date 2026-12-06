@@ -1,5 +1,6 @@
 #include "topology/topology_engine.h"
 
+#include <cmath>
 #include <iostream>
 
 #define CHECK(expr) do { if (!(expr)) { std::cerr << "CHECK failed: " #expr " at " << __FILE__ << ":" << __LINE__ << "\n"; return 1; } } while (0)
@@ -50,6 +51,22 @@ int main() {
     CHECK(!r_early.crossed);
     auto r_late = topo.evaluate_crossing("peer_a", 600, 0, 0, -5, 260000, settings, false);
     CHECK(r_late.crossed && r_late.target_peer == "peer_b");
+
+    // 6. Magnetic edge snapping + active shared edges
+    const auto [sx, sy] = topo.snap_peer_position("peer_b", 12.0f, -1425.0f, 45.0f);
+    CHECK(std::abs(sx - 0.0f) < 1.0f);
+    CHECK(std::abs(sy - (-1440.0f)) < 1.0f);
+
+    const auto edges = topo.active_shared_edges();
+    CHECK(!edges.empty());
+    bool found_local_top = false;
+    for (const auto& e : edges) {
+        if (e.from_peer == "peer_a" && e.to_peer == "peer_b" && e.dir == EdgeDirection::Top) {
+            found_local_top = true;
+            CHECK(e.os_x2 > e.os_x1);
+        }
+    }
+    CHECK(found_local_top);
 
     std::cout << "test_topology PASSED\n";
     return 0;

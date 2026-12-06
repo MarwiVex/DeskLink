@@ -12,6 +12,7 @@
 #include "common/logger.h"
 #include "common/win_utils.h"
 #include "core/desklink_app.h"
+#include "service/session_agent.h"
 #include "service/win_service.h"
 #include "ui/ui_window.h"
 
@@ -38,6 +39,7 @@ void print_help() {
               << "  --headless            Run background engine without GUI window\n"
               << "  --config <path>       Use custom JSON configuration file\n"
               << "  --service             Internal flag used by Windows SCM\n"
+              << "  --agent               Internal Session Agent for UAC / Lock Screen desktop\n"
               << "  --install-service     Install & start DeskLinkService (requires Admin)\n"
               << "  --uninstall-service   Stop & remove DeskLinkService (requires Admin)\n"
               << "  --setup-firewall      Add Windows Firewall inbound rules (requires Admin)\n";
@@ -51,6 +53,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     bool minimized = false;
     bool headless = false;
     bool run_service = false;
+    bool run_agent = false;
     bool install_service = false;
     bool uninstall_service = false;
     bool setup_fw = false;
@@ -63,6 +66,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         else if (arg == "--minimized") minimized = true;
         else if (arg == "--headless") headless = true;
         else if (arg == "--service") run_service = true;
+        else if (arg == "--agent") run_agent = true;
         else if (arg == "--install-service") install_service = true;
         else if (arg == "--uninstall-service") uninstall_service = true;
         else if (arg == "--setup-firewall") setup_fw = true;
@@ -113,6 +117,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     if (run_service) {
         return desklink::WinService::run_service_main(config_path);
+    }
+
+    if (run_agent) {
+        return desklink::SessionAgent::run_agent_main();
     }
 
     HANDLE single_mutex = nullptr;

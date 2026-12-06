@@ -37,6 +37,7 @@ private:
 /**
  * Windows CNG cryptographic engine:
  * - ECDH P-256 ephemeral key agreement
+ * - ECDSA P-256 persistent identity signing & verification
  * - RFC 5869 HKDF-SHA256 key derivation
  * - HMAC-SHA256 PIN/PSK mutual authentication
  * - AES-256-GCM AEAD encryption/decryption
@@ -53,6 +54,7 @@ public:
     static bool random_bytes(uint8_t* out, size_t len);
     static std::array<uint8_t, kSha256Size> sha256(const uint8_t* data, size_t len);
     static std::string sha256_hex(const uint8_t* data, size_t len);
+    static std::string format_fingerprint(const std::vector<uint8_t>& pub_blob);
 
     static std::array<uint8_t, kSha256Size> hmac_sha256(
         const uint8_t* key, size_t key_len,
@@ -69,10 +71,20 @@ public:
     bool derive_shared_secret(const std::vector<uint8_t>& peer_public_blob,
                               std::vector<uint8_t>& out_shared_secret) const;
 
-    // Derive directional session keys from ECDH secret + PIN + peer IDs
+    // Persistent ECDSA P-256 (for TOFU identity keys)
+    static bool generate_ecdsa_keypair(std::vector<uint8_t>& out_private_blob,
+                                       std::vector<uint8_t>& out_public_blob);
+    static bool ecdsa_sign(const std::vector<uint8_t>& private_blob,
+                           const uint8_t* data, size_t len,
+                           std::vector<uint8_t>& out_signature);
+    static bool ecdsa_verify(const std::vector<uint8_t>& public_blob,
+                             const uint8_t* data, size_t len,
+                             const std::vector<uint8_t>& signature);
+
+    // Derive directional session keys from ECDH secret + PIN/TOFU salt + peer IDs
     static SessionKeys derive_session_keys(
         const std::vector<uint8_t>& shared_secret,
-        const std::string& pin,
+        const std::string& salt_context,
         const std::string& local_id,
         const std::string& remote_id);
 
@@ -104,13 +116,11 @@ public:
     bool init(const SessionKeys& keys);
     bool is_ready() const;
 
-    // Encrypts plaintext -> [8-byte seq][16-byte tag][ciphertext]
     bool encrypt(uint64_t seq,
                  const uint8_t* aad, size_t aad_len,
                  const uint8_t* plaintext, size_t plain_len,
                  std::vector<uint8_t>& out_packet);
 
-    // Decrypts [8-byte seq][16-byte tag][ciphertext] -> plaintext (with replay check)
     bool decrypt(const uint8_t* packet, size_t packet_len,
                  const uint8_t* aad, size_t aad_len,
                  bool allow_out_of_order,
