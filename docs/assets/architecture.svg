@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f141e"/>
+      <stop offset="100%" stop-color="#161f2e"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <style>
+      .title { font: 700 18px 'Segoe UI', system-ui, sans-serif; fill: #f1f5f9; }
+      .sub { font: 400 12px 'Segoe UI', system-ui, sans-serif; fill: #94a3b8; }
+      .box-title { font: 700 13px 'Segoe UI', system-ui, sans-serif; fill: #e2e8f0; }
+      .box-text { font: 400 11.5px 'Segoe UI', system-ui, sans-serif; fill: #cbd5e1; }
+      .tag { font: 600 10.5px 'Segoe UI', system-ui, sans-serif; fill: #22d3ee; }
+      .card { fill: #1b2434; stroke: #334155; stroke-width: 1.5; rx: 8; }
+      .plane { fill: #142235; stroke: #38bdf8; stroke-width: 1.5; rx: 8; }
+      .arrow { stroke: #38bdf8; stroke-width: 2; fill: none; }
+    </style>
+  </defs>
+
+  <rect width="960" height="400" fill="url(#bg)" rx="10"/>
+  <text x="28" y="34" class="title">DeskLink v2.1 — Symmetric P2P Mesh &amp; 3-Plane Encrypted Architecture</text>
+  <text x="28" y="54" class="sub">Zero Head-of-Line Blocking · TOFU ECDSA P-256 + ECDH + AES-256-GCM · WASAPI / Opus In-Band FEC</text>
+
+  <!-- Left: Input & Capture -->
+  <rect x="28" y="80" width="250" height="145" class="card"/>
+  <text x="44" y="104" class="tag">INPUT &amp; PRIVILEGE ENGINE</text>
+  <text x="44" y="126" class="box-title">Zero-Wait Hook + Raw Input</text>
+  <text x="44" y="146" class="box-text">• WH_MOUSE_LL / WH_KEYBOARD_LL</text>
+  <text x="44" y="164" class="box-text">• Lock-Free SPSC RingBuffer (4096)</text>
+  <text x="44" y="182" class="box-text">• 2D Mixed-DPI Topology + 1x1 Clip</text>
+  <text x="44" y="200" class="box-text">• SessionAgent (UAC / Winlogon)</text>
+
+  <!-- Left Bottom: Audio DSP -->
+  <rect x="28" y="242" width="250" height="132" class="card"/>
+  <text x="44" y="266" class="tag">WASAPI &amp; DSP MATRIX</text>
+  <text x="44" y="288" class="box-title">Low-Latency Audio Pipeline</text>
+  <text x="44" y="308" class="box-text">• System / Per-App / Mic Capture</text>
+  <text x="44" y="326" class="box-text">• PCM16 / PCM24 96kHz / Opus+FEC</text>
+  <text x="44" y="344" class="box-text">• Cubic Resampler + 2x FIR Decimator</text>
+  <text x="44" y="362" class="box-text">• Zero-Alloc Jitter Buffer + VAD/DTX</text>
+
+  <!-- Center: 3 Encrypted Planes -->
+  <rect x="330" y="80" width="300" height="84" class="plane"/>
+  <text x="346" y="102" class="tag">PLANE 1 · UDP 24800 (DSCP EF)</text>
+  <text x="346" y="122" class="box-title">Realtime Plane (AES-256-GCM)</text>
+  <text x="346" y="142" class="box-text">Mouse Moves · Audio Frames · QPC Ping</text>
+
+  <rect x="330" y="178" width="300" height="84" class="plane"/>
+  <text x="346" y="200" class="tag">PLANE 2 · TCP 24800 (TCP_NODELAY)</text>
+  <text x="346" y="220" class="box-title">Reliable Control Plane</text>
+  <text x="346" y="240" class="box-text">TOFU Handshake · Keys · Buttons · Focus</text>
+
+  <rect x="330" y="276" width="300" height="98" class="plane"/>
+  <text x="346" y="298" class="tag">PLANE 3 · TCP 24802 (BW Capped)</text>
+  <text x="346" y="318" class="box-title">Bulk Transfer Plane</text>
+  <text x="346" y="338" class="box-text">WIC PNG Clipboard · Streaming SHA-256</text>
+  <text x="346" y="356" class="box-text">OLE 2px Edge Drag &amp; Drop · Challenge Auth</text>
+
+  <!-- Right: Discovery & Peer -->
+  <rect x="682" y="80" width="250" height="145" class="card"/>
+  <text x="698" y="104" class="tag">DISCOVERY &amp; IDENTITY</text>
+  <text x="698" y="126" class="box-title">Dual-Stack IPv4/IPv6 Mesh</text>
+  <text x="698" y="146" class="box-text">• RFC 6762 mDNS (_desklink._udp.local)</text>
+  <text x="698" y="164" class="box-text">• UDP Broadcast + Manual / VPN Peers</text>
+  <text x="698" y="182" class="box-text">• DPAPI Protected ECDSA P-256 Keys</text>
+  <text x="698" y="200" class="box-text">• Post-AEAD ReplayWindow Protection</text>
+
+  <rect x="682" y="242" width="250" height="132" class="card"/>
+  <text x="698" y="266" class="tag">REMOTE PEER EXECUTION</text>
+  <text x="698" y="288" class="box-title">FIFO Injector &amp; Mixer</text>
+  <text x="698" y="308" class="box-text">• Strict SendInput + VK_PACKET Unicode</text>
+  <text x="698" y="326" class="box-text">• Bitset Anti-Stuck Key/Button Release</text>
+  <text x="698" y="344" class="box-text">• WASAPI Shared / Exclusive Renderer</text>
+  <text x="698" y="362" class="box-text">• DirectX 11 + Dear ImGui (ES / EN)</text>
+
+  <!-- Connectors -->
+  <path d="M 278 130 L 330 122" class="arrow"/>
+  <path d="M 278 165 L 330 220" class="arrow"/>
+  <path d="M 278 308 L 330 135" class="arrow"/>
+  <path d="M 630 122 L 682 152" class="arrow"/>
+  <path d="M 630 220 L 682 295" class="arrow"/>
+  <path d="M 630 325 L 682 325" class="arrow"/>
+</svg>

@@ -1,36 +1,59 @@
-# DeskLink v2
+# DeskLink
 
-**DeskLink** is an ultra-low-latency, peer-to-peer **Windows Software KVM & LAN Audio Matrix** written in **C++20** with native Win32/WASAPI/CNG/WIC/OLE/DirectX 11 APIs. It is engineered to eliminate the latency spikes, key transposition bugs, rigid topologies, and lack of audio sharing found in legacy tools like Mouse Without Borders.
+[Versión en Español](README.es.md)
+
+Ultra-low-latency, peer-to-peer **Windows Software KVM & LAN Audio Matrix** written in **C++20** with native Win32, WASAPI, CNG, WIC, OLE, and DirectX 11 APIs. Engineered to eliminate the latency spikes, key transposition bugs, rigid topologies, and lack of audio sharing found in legacy tools.
+
+![DeskLink Demo](docs/assets/demo.gif)
 
 ---
 
-## Key Features (v2.0)
+## Architecture Overview
+
+![DeskLink Architecture](docs/assets/architecture.svg)
+
+---
+
+## Main Features
 
 ### 1. Peer-to-Peer Mesh KVM & Windows Session Hardening
 - **Symmetric P2P Mesh (No 4-PC Cap)**: Any PC can control any other PC using its own mouse and keyboard (with multi-hop `A -> B -> C` transitions).
-- **Service + Session Agent (`--service` / `--agent`)**: `DeskLinkService` (`LocalSystem`) launches an active-console session child agent via `WTSGetActiveConsoleSessionId` + `CreateProcessAsUserW` that dynamically switches between `Default` and `Winlogon` desktops (`OpenInputDesktop` / `SetThreadDesktop`) over `\\.\pipe\DeskLinkPrivilegedIPC` for UAC, Task Manager, and Lock Screen control plus `SendSAS` (`Ctrl+Alt+Del`).
-- **Clean 1×1 `ClipCursor` Cursor Hiding**: Confines the inactive local cursor to a 1×1 invisible layered capture window with `SetCursor(nullptr)` instead of parking it near screen corners.
-- **Zero-Wait Input Hook (`THREAD_PRIORITY_TIME_CRITICAL`)**: Global `WH_MOUSE_LL`, `WH_KEYBOARD_LL`, and `WM_INPUT` (`RIDEV_INPUTSINK`) push into a lock-free SPSC `RingBuffer` and return in microseconds.
-- **High Polling-Rate Coalescing & Gaming Raw Input**: Configurable coalescing window (`0..5000 us`) handles 1000–4000 Hz gaming mice, plus unclamped Relative Raw Input (`Ctrl+Alt+G`).
-- **Exact Bitset Anti-Stuck Key Tracker & Precision Touchpad**: `InputStateTracker` bitsets (`512` scancodes, `256` VKs, `6` mouse buttons) release every held key/button on focus loss or Wi-Fi drop. Captures & synthesizes 3/4-finger Precision Touchpad swipes and high-resolution smooth scrolling.
-- **Interactive Global Hotkey Binder**: Bind custom keyboard combinations or mouse `XButton1`/`XButton2` directly in **Input & Hotkeys** and persist them in `desklink_config.json`.
+- **Service + Session Agent (`--service` / `--agent`)**: `DeskLinkService` (`LocalSystem`) launches a session-scoped agent (`WTSGetActiveConsoleSessionId` + `CreateProcessAsUserW`) switching dynamically between `Default` and `Winlogon` desktops (`OpenInputDesktop` / `SetThreadDesktop`) over a hardened named pipe (`SY`/`BA` DACL, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `OVERLAPPED` I/O) for UAC, Task Manager, Lock Screen control, and `SendSAS` (`Ctrl+Alt+Del`).
+- **Zero-Wait Input Hook (`THREAD_PRIORITY_TIME_CRITICAL`)**: Global `WH_MOUSE_LL`, `WH_KEYBOARD_LL`, and `WM_INPUT` (`RIDEV_INPUTSINK`) push events into a lock-free SPSC `RingBuffer<4096>`, with hotkey callbacks dispatched off-hook and `timeBeginPeriod(1)` precision.
+- **International Layouts, `AltGr`, `VK_PACKET` & Anti-Stuck Tracker**: Independent left/right modifier tracking, `AltGr` filtering (`is_altgr_active`), `KEYEVENTF_UNICODE` injection for IME/dead-key characters, `InputStateTracker` bitsets, and clean `1x1` `ClipCursor` confinement.
+- **Interactive Hotkey Binder & Precision Touchpad**: Bind custom keyboard combinations or mouse `XButton1`/`XButton2` across all 9 peer slots, plus 3/4-finger Precision Touchpad gesture forwarding (`HidP_*` HID parsing) and smooth scrolling.
 
 ### 2. Free 2D Multi-Monitor Topology & Hotplug Resilience
-- **Continuous 2D Canvas with Magnetic Snap**: Drag multi-monitor PCs freely anywhere with automatic Per-Monitor DPI compensation, magnetic edge/corner snapping (hold `Alt` to bypass), and luminous cyan bars highlighting active crossing edges.
-- **Hotplug & Power Resilience**: `SystemEventMonitor` listens to `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, `WM_POWERBROADCAST` (Sleep/Resume), and `NotifyIpInterfaceChange` to refresh monitor layouts and reset sockets with exponential backoff automatically.
+- **Continuous 2D Mixed-DPI Canvas**: Arrange multi-monitor PCs freely anywhere (left, right, above, below, staggered) with automatic Mixed-DPI compensation, magnetic snapping (hold `Alt` to bypass), luminous cyan active crossing edges, and **Clear Offline** management.
+- **Hotplug & Power Resilience**: `SystemEventMonitor` listens to `WM_POWERBROADCAST`, `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `NotifyIpInterfaceChange` to refresh monitor layouts and reset sockets automatically.
 
 ### 3. Enthusiast LAN Audio Matrix (No Kernel Drivers Required)
-- **Hub Mode & Full N × M Matrix**: Route audio from all secondary PCs into your main headphones, or send audio bidirectionally.
-- **Real Opus In-Band FEC + PLC**: Encodes with `OPUS_SET_INBAND_FEC(1)` and reconstructs dropped Wi-Fi frames via real `decode_fec(..., decode_fec=1)` from packet `N+1` before falling back to PLC.
-- **Hi-Res PCM24 / 96 kHz & WASAPI Exclusive**: Supports **PCM16**, **PCM24**, and **Opus** at **48 kHz** or **96 kHz**, **16/24-bit**, with optional **WASAPI Exclusive** mode (automatic Shared fallback).
-- **VAD / DTX Silence Gate & E2E Latency**: Configurable threshold (`-70 dBFS` default) and hold timer (`200 ms`) pause audio transmission during silence while optionally injecting `-85 dBFS` comfort noise, alongside live per-peer E2E audio latency and FEC recovery counters.
-- **WASAPI Loopback & Win10/11 Process Loopback + Mic Forwarding**: Isolate or exclude a specific app PID, adjust per-peer gain/mute, enable Follow-Focus Auto-Ducking, or forward your microphone (Follow-Focus or Push-to-Talk with VB-Cable detection).
+- **Hub Mode & Full N × M Matrix**: Route audio from secondary PCs into your main headphones or stream bidirectionally, with independent `(PeerId, stream_id)` jitter buffers so system and microphone streams never collide.
+- **Opus In-Band FEC + Hi-Res PCM24 / 96 kHz**: Supports **PCM16**, **PCM24**, and **Opus** (`OPUS_APPLICATION_AUDIO` LBRR In-Band FEC for `>= 10 ms` frames, `RESTRICTED_LOWDELAY` for `2.5/5 ms`), with a 2:1 Blackman FIR decimator (`96 kHz -> 48 kHz`) when mixing PCM and Opus peers.
+- **Continuous Cubic Resampler & WASAPI Exclusive**: Stateful Catmull-Rom cubic Hermite resampler, 5.1/7.1 stereo downmix, `24-bit` packed + `wValidBitsPerSample` rendering, `IsFormatSupported` Exclusive negotiation (auto Shared fallback), and zero-allocation circular `AudioJitterBuffer`.
+- **VAD / DTX Silence Gate & Mic Forwarding**: Configurable threshold (`-70 dBFS`) and hold timer (`200 ms`) with `-85 dBFS` comfort noise, Follow-Focus Auto-Ducking, and Push-to-Talk microphone forwarding with VB-Cable detection.
 
-### 4. TOFU Security, Dual-Stack Networking, WIC PNG Clipboard & Edge Drag & Drop
-- **Dual-Stack IPv4/IPv6 + Native RFC 6762/6763 mDNS**: `AF_INET6` sockets (`IPV6_V6ONLY=0`) + `_desklink._udp.local` multicast discovery alongside UDP broadcast and manual IP/IPv6/Tailscale/ZeroTier connections.
-- **TOFU ECDSA P-256 + DPAPI + AES-256-GCM**: Persistent ECDSA P-256 identity encrypted at rest via Windows **DPAPI** (`CryptProtectData`), PIN verification on first pair (`HMAC-SHA256`), automatic ECDSA signature auth thereafter, and `KeyMismatch` protection with peer revocation in the UI.
-- **WIC Lossless PNG Clipboard & OLE Edge Drag & Drop**: Compresses `CF_DIB`/`CF_DIBV5` screenshots losslessly via Windows Imaging Component (`PNG` preserving 32-bit BGRA alpha), plus 2 px click-through (`WS_EX_TRANSPARENT`) active screen-edge OLE `IDropTarget` strips, streaming full-file SHA-256 verification, transfer cancellation, and Windows reserved-name sanitization.
-- **Bilingual Dark UI (ES/EN), Per-Monitor DPI & Portable `/MT` Binary**: DirectX 11 + Dear ImGui rendered with `Segoe UI` (`16.5 px`, Latin Extended glyphs), dynamic `WM_DPICHANGED` scaling, DXGI device-reset recovery, static CRT (`/MT`) with Windows version resources & `PerMonitorV2` manifest, and automated CI builds with `SHA256SUMS.txt`.
+### 4. TOFU Security, Dual-Stack IPv6/mDNS & Transfers
+- **Post-AEAD Replay Protection & TOFU ECDSA P-256**: Persistent ECDSA P-256 keys protected via Windows **DPAPI** (`CryptProtectData`), first-pair PIN verification (`HMAC-SHA256`), HKDF-SHA256 Bulk challenge-response authentication, and `ReplayWindow` validation executed **only after** AES-256-GCM tag verification.
+- **Dual-Stack IPv4/IPv6 + Native mDNS**: `AF_INET6` (`IPV6_V6ONLY=0`) + RFC 6762/6763 `_desklink._udp.local` multicast across active adapters, UDP broadcast, and manual IP/IPv6/Tailscale/ZeroTier peers.
+- **WIC Lossless PNG Clipboard & Streaming SHA-256 Transfers**: `CF_DIB`/`CF_DIBV5` lossless PNG compression with 32-bit BGRA alpha, 2 px click-through (`WS_EX_TRANSPARENT`) OLE edge Drag & Drop strips, full-file streaming SHA-256 verification, Windows reserved-name sanitization, folder transfers, and cancellation.
+- **Bilingual Dark UI (ES/EN) & Portable `/MT` Binary**: DirectX 11 + Dear ImGui (`Segoe UI`), dynamic `WM_DPICHANGED` scaling, DXGI device-reset recovery, and static CRT (`/MT`) portable executable.
+
+---
+
+## Screenshots
+
+| 2D Topology & Mixed-DPI | LAN Audio Matrix |
+| :---: | :---: |
+| ![Topology 2D](docs/assets/topology-2d.png) | ![Audio Matrix](docs/assets/audio-matrix.png) |
+
+| Input & Interactive Hotkeys | Clipboard & File Transfers |
+| :---: | :---: |
+| ![Input & Hotkeys](docs/assets/input-hotkeys.png) | ![Clipboard & Files](docs/assets/clipboard-files.png) |
+
+| Network, TOFU & Telemetry |
+| :---: |
+| ![Network & Telemetry](docs/assets/network-telemetry.png) |
 
 ---
 
@@ -39,7 +62,7 @@
 ### Requirements
 - Visual Studio 2022 (MSVC C++20, `/W4`) + Windows SDK 10.0.20348+
 - CMake 3.24+
-- Git (for CMake `FetchContent`: `xiph/opus`, `ocornut/imgui`, `nlohmann/json`)
+- Git (CMake `FetchContent`: `nlohmann/json`, `xiph/opus`, `ocornut/imgui`)
 
 ### Build & Test (9 CTest Suites)
 ```powershell

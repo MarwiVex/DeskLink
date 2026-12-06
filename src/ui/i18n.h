@@ -59,6 +59,8 @@ inline const std::unordered_map<std::string_view, I18nPair>& i18n_dict() {
                        "Drag each PC's monitor group freely to match your physical desk layout (left/right/above/below/staggered). Multi-monitor & DPI differences are compensated automatically."}},
         {"topo.canvas_zoom", {"Zoom del Lienzo", "Canvas Zoom"}},
         {"topo.reset_view", {"Restablecer Vista", "Reset View"}},
+        {"topo.clear_offline", {"Limpiar Offline", "Clear Offline"}},
+        {"topo.remove", {"Quitar", "Remove"}},
         {"topo.magnetic_snap", {"Ajuste Magnético (Mantén Alt para omitir)", "Magnetic Snap (Hold Alt to bypass)"}},
         {"topo.peer_sensitivity", {"Sensibilidad del Peer", "Peer Sensitivity"}},
         {"topo.switch_focus", {"Cambiar Foco", "Switch Focus"}},

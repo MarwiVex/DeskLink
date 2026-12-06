@@ -28,6 +28,27 @@ void UiWindow::render_tab_topology() {
         state_.canvas_pan_y = 90.0f;
     }
     ImGui::SameLine();
+    if (ImGui::Button(tr_id("topo.clear_offline", "topo_clear_offline").c_str())) {
+        const auto all_layouts = app_.topology().export_layouts();
+        for (const auto& lay : all_layouts) {
+            if (lay.peer_id == cfg.network.local_peer_id) continue;
+            bool is_conn = false;
+            for (const auto& p : peers) {
+                if (p.id == lay.peer_id && p.state == PeerConnectionState::Connected) {
+                    is_conn = true;
+                    break;
+                }
+            }
+            if (!is_conn) {
+                app_.topology().remove_peer(lay.peer_id);
+                if (state_.selected_peer == lay.peer_id) {
+                    state_.selected_peer.clear();
+                }
+            }
+        }
+        app_.save_config();
+    }
+    ImGui::SameLine();
     if (ImGui::Checkbox(tr_id("topo.magnetic_snap", "topo_magnetic_snap").c_str(),
                         &cfg.input.magnetic_snap_enabled)) {
         app_.update_config(cfg);
@@ -116,6 +137,11 @@ void UiWindow::render_tab_topology() {
 
         bool is_online = is_local;
         std::string label = is_local ? cfg.network.hostname : cm.peer_id;
+        if (!is_local) {
+            if (auto lay = app_.topology().get_peer_layout(cm.peer_id); lay && !lay->hostname.empty()) {
+                label = lay->hostname;
+            }
+        }
         for (const auto& p : peers) {
             if (p.id == cm.peer_id) {
                 is_online = (p.state == PeerConnectionState::Connected);
@@ -182,6 +208,21 @@ void UiWindow::render_tab_topology() {
             ImGui::SameLine();
             if (ImGui::Button(tr_id("topo.sas", "topo_sas").c_str())) {
                 app_.trigger_remote_action(state_.selected_peer, SystemActionType::SendSAS);
+            }
+            bool sel_online = false;
+            for (const auto& p : peers) {
+                if (p.id == state_.selected_peer && p.state == PeerConnectionState::Connected) {
+                    sel_online = true;
+                    break;
+                }
+            }
+            if (!sel_online) {
+                ImGui::SameLine();
+                if (ImGui::Button(tr_id("topo.remove", "topo_remove").c_str())) {
+                    app_.topology().remove_peer(state_.selected_peer);
+                    state_.selected_peer.clear();
+                    app_.save_config();
+                }
             }
         }
     } else {
