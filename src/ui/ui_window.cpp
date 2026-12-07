@@ -477,7 +477,7 @@ int UiWindow::run(bool start_minimized) {
 
     add_tray_icon(hwnd);
     g_minimized_to_tray = start_minimized;
-    ShowWindow(hwnd, start_minimized ? SW_HIDE : SW_SHOWDEFAULT);
+    ShowWindow(hwnd, start_minimized ? SW_HIDE : SW_SHOWNORMAL);
     UpdateWindow(hwnd);
 
     IMGUI_CHECKVERSION();

@@ -322,6 +322,15 @@ void PeerManager::stop() {
 
 void PeerManager::reset_network() {
     if (!running_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> reset_lock(reset_mutex_);
+    if (!running_.load(std::memory_order_acquire)) return;
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    if (last_reset_ms_ != 0 && (now_ms - last_reset_ms_) < 1500) {
+        return;
+    }
+    last_reset_ms_ = now_ms;
     log_info("PeerManager: resetting network sockets & reconnect backoff after power/IP change");
 
     std::vector<std::shared_ptr<PeerSession>> all_sessions;

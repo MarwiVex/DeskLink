@@ -115,6 +115,8 @@ private:
     std::atomic<uint32_t> bulk_limit_mbps_{0};
 
     std::mutex sock_lifecycle_mutex_;
+    std::mutex reset_mutex_;
+    uint64_t last_reset_ms_ = 0;
     uintptr_t udp_sock_ = ~uintptr_t(0);
     uintptr_t tcp_ctrl_listen_ = ~uintptr_t(0);
     uintptr_t tcp_bulk_listen_ = ~uintptr_t(0);
