@@ -135,6 +135,58 @@ int main() {
         CHECK(j3.crossed && j3.target_peer == "neighbor");
     }
 
+    // 10. Hostname deduplication + connected_peers filter on evaluate_crossing & active_shared_edges
+    {
+        TopologyEngine dedup_topo;
+        dedup_topo.set_local_peer("laptop_1", "CHELI", {
+            {1, "L1", 0, 0, 1920, 1080, 144, true}
+        });
+
+        PeerLayout stale;
+        stale.peer_id = "old_desktop_id";
+        stale.hostname = "DESKTOP-8KLSIGP";
+        stale.canvas_x = -2646.0f;
+        stale.canvas_y = 0.0f;
+        stale.sensitivity = 1.35f;
+        stale.monitors = {{1, "D1", 0, 0, 1280, 800, 96, true}, {2, "D2", 1280, 0, 1366, 768, 96, false}};
+
+        PeerLayout offline_ghost;
+        offline_ghost.peer_id = "ghost_id";
+        offline_ghost.hostname = "GHOST-PC";
+        offline_ghost.canvas_x = 1920.0f;
+        offline_ghost.canvas_y = 0.0f;
+        offline_ghost.monitors = {{1, "G1", 0, 0, 1920, 1080, 96, true}};
+
+        dedup_topo.load_layouts({stale, offline_ghost});
+
+        // New peer_id for DESKTOP-8KLSIGP should replace stale and inherit position & sensitivity
+        dedup_topo.upsert_peer("new_desktop_id", "DESKTOP-8KLSIGP", stale.monitors);
+        CHECK(!dedup_topo.get_peer_layout("old_desktop_id").has_value());
+        auto migrated = dedup_topo.get_peer_layout("new_desktop_id");
+        CHECK(migrated.has_value());
+        CHECK(std::abs(migrated->canvas_x - (-2646.0f)) < 0.5f);
+        CHECK(std::abs(migrated->sensitivity - 1.35f) < 0.01f);
+
+        // With only new_desktop_id connected, ghost_id must NOT produce shared edges or crossings
+        dedup_topo.set_connected_peers({"new_desktop_id"});
+        const auto dedup_edges = dedup_topo.active_shared_edges();
+        for (const auto& e : dedup_edges) {
+            CHECK(e.to_peer != "ghost_id" && e.from_peer != "ghost_id");
+        }
+
+        InputSettings cset;
+        cset.edge_delay_ms = 0;
+        cset.edge_push_px = 1;
+        cset.dead_corner_px = 0;
+        cset.wrap_around = false;
+
+        auto cross_ghost = dedup_topo.evaluate_crossing("laptop_1", 1919, 500, 10, 0, 100000, cset, false);
+        CHECK(!cross_ghost.crossed);
+
+        auto cross_live = dedup_topo.evaluate_crossing("laptop_1", 0, 500, -10, 0, 200000, cset, false);
+        CHECK(cross_live.crossed && cross_live.target_peer == "new_desktop_id");
+    }
+
     std::cout << "test_topology PASSED\n";
     return 0;
 }

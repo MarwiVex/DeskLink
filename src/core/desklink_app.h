@@ -78,6 +78,7 @@ private:
     void on_bulk_msg(const PeerId& from, MsgType type, const std::vector<uint8_t>& frame);
     void on_peer_state(const PeerId& peer_id, const PeerRuntimeInfo& info);
     void refresh_edge_strips();
+    void sync_topology_connected_peers();
 
     void handle_local_mouse_move(int32_t x, int32_t y, int32_t dx, int32_t dy, uint64_t ts_us);
     void handle_local_mouse_raw(int32_t dx, int32_t dy, uint64_t ts_us);
@@ -109,6 +110,8 @@ private:
     PeerId remote_controlling_peer_;
     int32_t remote_cursor_x_ = 0;
     int32_t remote_cursor_y_ = 0;
+    float rem_dx_ = 0.0f;
+    float rem_dy_ = 0.0f;
     std::atomic<uint32_t> mouse_seq_{1};
     std::atomic<bool> cursor_locked_{false};
     std::atomic<bool> gaming_mode_{false};

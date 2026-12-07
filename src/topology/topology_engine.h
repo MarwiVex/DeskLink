@@ -5,6 +5,7 @@
 
 #include <mutex>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,7 @@ public:
     void set_local_peer(const PeerId& id, const std::string& hostname, const std::vector<MonitorRect>& monitors);
     void upsert_peer(const PeerId& id, const std::string& hostname, const std::vector<MonitorRect>& monitors);
     void remove_peer(const PeerId& id);
+    void set_connected_peers(const std::set<PeerId>& connected_ids);
 
     void load_layouts(const std::vector<PeerLayout>& layouts);
     std::vector<PeerLayout> export_layouts() const;
@@ -90,6 +92,9 @@ private:
     mutable std::mutex mutex_;
     PeerId local_peer_id_;
     std::vector<PeerLayout> layouts_;
+    std::set<PeerId> connected_peers_;
+    bool has_connectivity_filter_ = false;
+    bool is_peer_active_unlocked(const PeerId& id) const;
 
     EdgeDir pending_dir_ = EdgeDir::None;
     uint64_t pending_start_us_ = 0;

@@ -39,6 +39,7 @@ struct ClientWorker {
 struct ClientPipeHolder {
     std::mutex mutex;
     HANDLE handle = INVALID_HANDLE_VALUE;
+    std::atomic<uint64_t> last_miss_tick_ms{0};
 
     ~ClientPipeHolder() {
         if (handle != INVALID_HANDLE_VALUE) {
@@ -349,6 +350,12 @@ bool SessionAgent::try_send_inputs(const tagINPUT* inputs, uint32_t count) {
     if (!inputs || count == 0) return false;
 
     auto& holder = client_pipe_holder();
+    const uint64_t now_ms = GetTickCount64();
+    const uint64_t miss_ms = holder.last_miss_tick_ms.load(std::memory_order_relaxed);
+    if (miss_ms != 0 && (now_ms - miss_ms) < 2000ULL) {
+        return false;
+    }
+
     std::lock_guard<std::mutex> lock(holder.mutex);
 
     uint32_t offset = 0;
@@ -363,10 +370,12 @@ bool SessionAgent::try_send_inputs(const tagINPUT* inputs, uint32_t count) {
         std::memcpy(pkt.data() + 1 + sizeof(uint32_t), inputs + offset, payload_bytes);
 
         if (!write_packet_with_retry_locked(holder, pkt.data(), static_cast<DWORD>(pkt.size()))) {
+            holder.last_miss_tick_ms.store(GetTickCount64(), std::memory_order_relaxed);
             return false;
         }
         offset += batch;
     }
+    holder.last_miss_tick_ms.store(0, std::memory_order_relaxed);
     return true;
 }
 

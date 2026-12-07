@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <limits>
+#include <set>
 
 namespace desklink {
 
@@ -56,6 +58,7 @@ bool DeskLinkApp::start(const std::string& config_path, bool headless) {
             [this](const PeerId& pid, const PeerRuntimeInfo& info) { on_peer_state(pid, info); })) {
         return false;
     }
+    sync_topology_connected_peers();
     peers_.set_bulk_bandwidth_limit_mbps(config_.transfer.bulk_bandwidth_limit_mbps);
 
     for (const auto& mp : config_.network.manual_peers) {
@@ -255,6 +258,16 @@ void DeskLinkApp::refresh_local_monitors() {
     log_info("Display/DPI change detected -> updated monitors & notified peers");
 }
 
+void DeskLinkApp::sync_topology_connected_peers() {
+    std::set<PeerId> connected;
+    for (const auto& p : peers_.peers()) {
+        if (p.state == PeerConnectionState::Connected) {
+            connected.insert(p.id);
+        }
+    }
+    topology_.set_connected_peers(connected);
+}
+
 void DeskLinkApp::refresh_edge_strips() {
     if (headless_) return;
     std::string local_id;
@@ -350,6 +363,8 @@ void DeskLinkApp::switch_focus_to_peer(const PeerId& peer_id,
         }
         remote_cursor_x_ = entry_x;
         remote_cursor_y_ = entry_y;
+        rem_dx_ = 0.0f;
+        rem_dy_ = 0.0f;
     }
 
     if (!prev_peer.empty() && prev_peer != local_id && prev_peer != peer_id) {
@@ -399,13 +414,37 @@ void DeskLinkApp::return_focus_local(int32_t restore_x, int32_t restore_y, bool 
         std::lock_guard<std::mutex> fl(focus_mutex_);
         prev_peer = active_peer_;
         active_peer_ = local_id;
+        rem_dx_ = 0.0f;
+        rem_dy_ = 0.0f;
+    }
+
+    if (restore_pos) {
+        if (auto lay = topology_.get_peer_layout(local_id); lay && !lay->monitors.empty()) {
+            const MonitorRect* best = &lay->monitors[0];
+            int64_t best_d2 = std::numeric_limits<int64_t>::max();
+            for (const auto& m : lay->monitors) {
+                const int32_t cx = std::clamp(restore_x, m.x, m.x + m.width - 1);
+                const int32_t cy = std::clamp(restore_y, m.y, m.y + m.height - 1);
+                const int64_t dx = restore_x - cx;
+                const int64_t dy = restore_y - cy;
+                const int64_t d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best = &m;
+                }
+            }
+            if (best->width > 20 && best->height > 20) {
+                restore_x = std::clamp(restore_x, best->x + 6, best->x + best->width - 7);
+                restore_y = std::clamp(restore_y, best->y + 6, best->y + best->height - 7);
+            }
+        }
     }
 
     topology_.reset_edge_accumulator();
-    input_hook_.set_remote_capture(false, 0, 0);
     if (!headless_) {
         overlay_.end_cursor_capture(restore_x, restore_y, restore_pos);
     }
+    input_hook_.set_remote_capture(false, 0, 0);
     if (!prev_peer.empty() && prev_peer != local_id) {
         FocusLeaveMsg leave;
         leave.hide_cursor = hide_cur;
@@ -510,11 +549,37 @@ void DeskLinkApp::handle_local_mouse_raw(int32_t dx, int32_t dy, uint64_t ts_us)
     const PeerId cur = active_focus_peer();
     if (cur.empty() || cur == local_id) return;
 
-    const float sens = topology_.peer_sensitivity(cur);
-    const int32_t sdx = static_cast<int32_t>(std::lround(static_cast<float>(dx) * sens));
-    const int32_t sdy = static_cast<int32_t>(std::lround(static_cast<float>(dy) * sens));
+    const bool gaming = is_gaming_mode();
+    float scale = topology_.peer_sensitivity(cur);
+    if (!gaming) {
+        auto get_primary_dpi = [](const std::optional<PeerLayout>& pl) -> uint32_t {
+            if (!pl || pl->monitors.empty()) return 96;
+            for (const auto& m : pl->monitors) {
+                if (m.primary && m.dpi > 0) return m.dpi;
+            }
+            return pl->monitors.front().dpi > 0 ? pl->monitors.front().dpi : 96;
+        };
+        const uint32_t local_dpi = get_primary_dpi(topology_.get_peer_layout(local_id));
+        const uint32_t target_dpi = get_primary_dpi(topology_.get_peer_layout(cur));
+        const float dpi_comp = std::clamp(
+            static_cast<float>(target_dpi) / static_cast<float>(local_dpi), 0.5f, 2.0f);
+        scale *= dpi_comp;
+    }
 
-    if (is_gaming_mode()) {
+    int32_t sdx = 0;
+    int32_t sdy = 0;
+    {
+        std::lock_guard<std::mutex> fl(focus_mutex_);
+        rem_dx_ += static_cast<float>(dx) * scale;
+        rem_dy_ += static_cast<float>(dy) * scale;
+        sdx = static_cast<int32_t>(std::trunc(rem_dx_));
+        sdy = static_cast<int32_t>(std::trunc(rem_dy_));
+        rem_dx_ -= static_cast<float>(sdx);
+        rem_dy_ -= static_cast<float>(sdy);
+    }
+    if (sdx == 0 && sdy == 0) return;
+
+    if (gaming) {
         MouseMoveRelMsg msg;
         msg.seq = mouse_seq_.fetch_add(1, std::memory_order_relaxed);
         msg.dx = sdx;
@@ -773,6 +838,7 @@ void DeskLinkApp::on_bulk_msg(const PeerId& from, MsgType type, const std::vecto
 void DeskLinkApp::on_peer_state(const PeerId& peer_id, const PeerRuntimeInfo& info) {
     if (info.state == PeerConnectionState::Connected) {
         topology_.upsert_peer(peer_id, info.hostname, info.monitors);
+        sync_topology_connected_peers();
         refresh_edge_strips();
 
         std::lock_guard<std::mutex> lock(cfg_mutex_);
@@ -786,6 +852,8 @@ void DeskLinkApp::on_peer_state(const PeerId& peer_id, const PeerRuntimeInfo& in
             config_.audio.peer_routes[peer_id] = rc;
         }
     } else if (info.state == PeerConnectionState::Disconnected) {
+        sync_topology_connected_peers();
+        refresh_edge_strips();
         bool was_remote_ctrl = false;
         {
             std::lock_guard<std::mutex> fl(focus_mutex_);

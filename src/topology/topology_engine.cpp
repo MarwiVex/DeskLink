@@ -13,6 +13,18 @@ float dpi_scale_factor(uint32_t dpi) {
 }
 } // namespace
 
+void TopologyEngine::set_connected_peers(const std::set<PeerId>& connected_ids) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    connected_peers_ = connected_ids;
+    has_connectivity_filter_ = true;
+}
+
+bool TopologyEngine::is_peer_active_unlocked(const PeerId& id) const {
+    if (!has_connectivity_filter_) return true;
+    if (id == local_peer_id_) return true;
+    return connected_peers_.find(id) != connected_peers_.end();
+}
+
 void TopologyEngine::set_local_peer(const PeerId& id, const std::string& hostname,
                                     const std::vector<MonitorRect>& monitors) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -49,6 +61,19 @@ void TopologyEngine::upsert_peer(const PeerId& id, const std::string& hostname,
                     if (!monitors.empty()) pl.monitors = monitors;
                     return;
                 }
+            }
+        }
+    }
+
+    // Deduplicate stale offline peer layouts sharing the exact same hostname (inherit saved position)
+    if (!hostname.empty()) {
+        for (auto& pl : layouts_) {
+            if (pl.peer_id != local_peer_id_ &&
+                pl.hostname == hostname &&
+                (!has_connectivity_filter_ || connected_peers_.find(pl.peer_id) == connected_peers_.end())) {
+                pl.peer_id = id;
+                if (!monitors.empty()) pl.monitors = monitors;
+                return;
             }
         }
     }
@@ -187,6 +212,7 @@ std::vector<SharedEdgeSegment> TopologyEngine::active_shared_edges(float gap_tol
     std::vector<SharedEdgeSegment> segments;
     std::vector<CanvasMonitorRect> all;
     for (const auto& pl : layouts_) {
+        if (!is_peer_active_unlocked(pl.peer_id)) continue;
         auto rects = build_canvas_rects_unlocked(pl);
         all.insert(all.end(), rects.begin(), rects.end());
     }
@@ -504,6 +530,7 @@ std::vector<CanvasMonitorRect> TopologyEngine::all_canvas_monitors() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<CanvasMonitorRect> all;
     for (const auto& pl : layouts_) {
+        if (!is_peer_active_unlocked(pl.peer_id)) continue;
         auto rects = build_canvas_rects_unlocked(pl);
         all.insert(all.end(), rects.begin(), rects.end());
     }
@@ -566,6 +593,7 @@ EdgeTransitionResult TopologyEngine::find_neighbor_on_canvas_unlocked(
     std::vector<CanvasMonitorRect> candidates;
     for (const auto& pl : layouts_) {
         if (pl.peer_id == from_peer) continue;
+        if (!is_peer_active_unlocked(pl.peer_id)) continue;
         auto rects = build_canvas_rects_unlocked(pl);
         candidates.insert(candidates.end(), rects.begin(), rects.end());
     }

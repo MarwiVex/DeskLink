@@ -105,8 +105,13 @@ void CursorOverlay::end_cursor_capture(int32_t restore_x, int32_t restore_y, boo
     restore_y_.store(restore_y, std::memory_order_release);
     capture_active_.store(false, std::memory_order_release);
     if (capture_hwnd_) {
-        PostMessageW(static_cast<HWND>(capture_hwnd_), WM_CAPTURE_END,
-                     restore_pos ? 1 : 0, 0);
+        DWORD_PTR res = 0;
+        if (!SendMessageTimeoutW(static_cast<HWND>(capture_hwnd_), WM_CAPTURE_END,
+                                 restore_pos ? 1 : 0, 0,
+                                 SMTO_ABORTIFHUNG | SMTO_BLOCK, 80, &res)) {
+            PostMessageW(static_cast<HWND>(capture_hwnd_), WM_CAPTURE_END,
+                         restore_pos ? 1 : 0, 0);
+        }
     }
 }
 
