@@ -112,11 +112,54 @@ void configure_udp_socket(uintptr_t sock_val, bool dscp_qos, bool is_ipv6) {
 
     if (dscp_qos) {
         int tos = 0xB8;
+        setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos));
         if (is_ipv6) {
             setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, reinterpret_cast<const char*>(&tos), sizeof(tos));
-        } else {
-            setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos));
         }
+    }
+}
+
+void try_apply_qwave_udp_flow(uintptr_t sock_val, const sockaddr* dst, int /*dst_len*/, uint32_t& in_out_flow_id) {
+    if (sock_val == ~uintptr_t(0) || !dst || in_out_flow_id != 0) return;
+
+    struct QosVersionCompat {
+        USHORT MajorVersion;
+        USHORT MinorVersion;
+    };
+    using FnQOSCreateHandle = BOOL(WINAPI*)(const QosVersionCompat* version, PHANDLE qos_handle);
+    using FnQOSAddSocketToFlow = BOOL(WINAPI*)(HANDLE qos_handle, SOCKET sock, const sockaddr* dest_addr,
+                                               DWORD traffic_type, DWORD flags, PULONG flow_id);
+
+    static std::mutex qwave_mu;
+    static bool initialized = false;
+    static HANDLE qos_handle = nullptr;
+    static FnQOSAddSocketToFlow p_add_flow = nullptr;
+
+    {
+        std::lock_guard<std::mutex> lock(qwave_mu);
+        if (!initialized) {
+            initialized = true;
+            HMODULE mod = LoadLibraryW(L"qwave.dll");
+            if (mod) {
+                auto p_create = reinterpret_cast<FnQOSCreateHandle>(GetProcAddress(mod, "QOSCreateHandle"));
+                p_add_flow = reinterpret_cast<FnQOSAddSocketToFlow>(GetProcAddress(mod, "QOSAddSocketToFlow"));
+                if (p_create && p_add_flow) {
+                    QosVersionCompat ver{1, 0};
+                    if (!p_create(&ver, &qos_handle)) {
+                        qos_handle = nullptr;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!qos_handle || !p_add_flow) return;
+    ULONG flow_id = 0;
+    constexpr DWORD kQOSTrafficTypeAudioVideo = 3;
+    constexpr DWORD kQOSNonAdaptiveFlow = 0x00000002;
+    if (p_add_flow(qos_handle, static_cast<SOCKET>(sock_val), dst,
+                   kQOSTrafficTypeAudioVideo, kQOSNonAdaptiveFlow, &flow_id)) {
+        in_out_flow_id = static_cast<uint32_t>(flow_id);
     }
 }
 

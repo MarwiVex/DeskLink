@@ -59,6 +59,9 @@ target_include_directories(imgui PUBLIC
 )
 target_compile_definitions(imgui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(imgui PUBLIC d3d11 dxgi dwmapi)
+if(MINGW)
+    target_link_libraries(imgui PUBLIC d3dcompiler)
+endif()
 
 # Core static library (all non-UI engine modules, shared with unit tests)
 add_library(desklink_core STATIC
@@ -109,6 +112,18 @@ if(MSVC)
     target_compile_options(desklink_core PUBLIC /W4 /utf-8 /EHsc /permissive-)
 endif()
 
+if(MINGW)
+    find_library(SAS_LIB NAMES sas PATHS "C:/Windows/System32")
+    if(NOT SAS_LIB)
+        set(SAS_LIB "C:/Windows/System32/sas.dll")
+    endif()
+    target_link_options(desklink_core PUBLIC -static -static-libgcc -static-libstdc++)
+    set(MINGW_EXTRA_LIBS ksuser uuid)
+else()
+    set(SAS_LIB sas)
+    set(MINGW_EXTRA_LIBS)
+endif()
+
 target_link_libraries(desklink_core PUBLIC
     opus
     nlohmann_json::nlohmann_json
@@ -130,7 +145,8 @@ target_link_libraries(desklink_core PUBLIC
     advapi32
     wtsapi32
     powrprof
-    sas
+    ${SAS_LIB}
+    ${MINGW_EXTRA_LIBS}
     winmm
     hid
     comdlg32
@@ -160,6 +176,9 @@ target_link_libraries(DeskLink PRIVATE
     desklink_core
     imgui
 )
+if(MINGW)
+    target_link_options(DeskLink PRIVATE -municode)
+endif()
 
 # Unit and integration tests
 enable_testing()

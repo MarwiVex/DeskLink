@@ -21,6 +21,7 @@ bool recv_tcp_frame(uintptr_t sock, std::vector<uint8_t>& out_payload, size_t ma
 void configure_tcp_low_latency(uintptr_t sock, bool nodelay);
 void set_tcp_recv_timeout(uintptr_t sock, uint32_t ms);
 void configure_udp_socket(uintptr_t sock, bool dscp_qos, bool is_ipv6);
+void try_apply_qwave_udp_flow(uintptr_t sock, const sockaddr* dst, int dst_len, uint32_t& in_out_flow_id);
 
 // Dual-Stack IPv4/IPv6 helpers (AF_INET6 with IPV6_V6ONLY=0 when enable_ipv6 is true)
 uintptr_t create_dualstack_udp_socket(uint16_t port, bool dscp_qos, bool enable_ipv6);

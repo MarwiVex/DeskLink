@@ -2,6 +2,7 @@
 
 #include "common/types.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -11,6 +12,23 @@
 namespace desklink {
 
 using AudioCapturedCallback = std::function<void(const float* interleaved_stereo, uint16_t frames_per_ch)>;
+
+/**
+ * Stateful 2:1 anti-aliased stereo decimator (96 kHz -> 48 kHz) using a
+ * 31-tap Blackman-windowed sinc linear-phase low-pass FIR filter.
+ */
+class StereoDecimator2x {
+public:
+    static constexpr size_t kNumTaps = 31;
+
+    StereoDecimator2x();
+    void reset();
+    void process(const float* in_96k_stereo, size_t in_frames, std::vector<float>& out_48k_stereo);
+
+private:
+    std::array<float, kNumTaps> coeffs_{};
+    std::vector<float> hist_; // Unprocessed tail frames in stereo interleaved layout
+};
 
 /**
  * Stateful continuous stereo resampler with Catmull-Rom cubic Hermite interpolation.
@@ -27,17 +45,19 @@ public:
                  size_t in_frames,
                  uint32_t src_rate,
                  uint32_t dst_rate,
-                 std::vector<float>& out_stereo);
+                 std::vector<float>& out_stereo,
+                 size_t max_out_frames = SIZE_MAX);
 
     void process_silence(size_t in_frames,
                          uint32_t src_rate,
                          uint32_t dst_rate,
-                         std::vector<float>& out_stereo);
+                         std::vector<float>& out_stereo,
+                         size_t max_out_frames = SIZE_MAX);
 
     double phase() const { return phase_; }
 
 private:
-    void run_cubic_loop(uint32_t src_rate, uint32_t dst_rate, std::vector<float>& out_stereo);
+    void run_cubic_loop(uint32_t src_rate, uint32_t dst_rate, std::vector<float>& out_stereo, size_t max_out_frames);
 
     std::vector<float> buf_;
     double phase_ = 1.0;

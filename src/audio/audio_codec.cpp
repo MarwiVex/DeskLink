@@ -27,7 +27,8 @@ bool AudioCodec::init(AudioCodecType type,
                       uint32_t sample_rate,
                       uint8_t channels,
                       uint32_t opus_bitrate_kbps,
-                      uint32_t frame_us) {
+                      uint32_t frame_us,
+                      bool is_voice) {
     cleanup();
     if (channels == 0) return false;
     type_ = type;
@@ -42,9 +43,11 @@ bool AudioCodec::init(AudioCodecType type,
     }
 
     // OPUS_APPLICATION_RESTRICTED_LOWDELAY is CELT-only and never emits LBRR In-Band FEC.
-    // Use OPUS_APPLICATION_AUDIO for >= 10 ms frames so SILK/Hybrid LBRR FEC is generated;
-    // keep RESTRICTED_LOWDELAY for <= 5 ms ultra-low-latency frames.
-    const int app = (frame_us_ <= 5000) ? OPUS_APPLICATION_RESTRICTED_LOWDELAY : OPUS_APPLICATION_AUDIO;
+    // Use OPUS_APPLICATION_AUDIO (system) / OPUS_APPLICATION_VOIP (voice) for >= 10 ms frames
+    // so In-Band FEC is active; keep RESTRICTED_LOWDELAY for <= 5 ms ultra-low-latency frames.
+    const int app = (frame_us_ <= 5000)
+        ? OPUS_APPLICATION_RESTRICTED_LOWDELAY
+        : (is_voice ? OPUS_APPLICATION_VOIP : OPUS_APPLICATION_AUDIO);
     opus_application_ = app;
 
     int err = OPUS_OK;
@@ -56,8 +59,9 @@ bool AudioCodec::init(AudioCodecType type,
 
     const uint32_t eff_kbps = (opus_bitrate_kbps > 0) ? opus_bitrate_kbps : 128;
     opus_encoder_ctl(enc_, OPUS_SET_BITRATE(static_cast<opus_int32>(eff_kbps * 1000)));
+    opus_encoder_ctl(enc_, OPUS_SET_VBR_CONSTRAINT(1));
     opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(8));
-    opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(app == OPUS_APPLICATION_AUDIO ? OPUS_AUTO : OPUS_SIGNAL_MUSIC));
+    opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(is_voice ? OPUS_SIGNAL_VOICE : OPUS_SIGNAL_MUSIC));
     opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(1));
     opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(packet_loss_perc_));
 

@@ -178,6 +178,7 @@ bool DeskLinkApp::start(const std::string& config_path, bool headless) {
         });
     }
 
+    audio_.set_local_peer_id(config_.network.local_peer_id);
     audio_.start(
         config_.audio,
         [this](const PeerId& target, const AudioFrameMsg& frame) {
@@ -552,18 +553,13 @@ void DeskLinkApp::handle_local_mouse_raw(int32_t dx, int32_t dy, uint64_t ts_us)
     const bool gaming = is_gaming_mode();
     float scale = topology_.peer_sensitivity(cur);
     if (!gaming) {
-        auto get_primary_dpi = [](const std::optional<PeerLayout>& pl) -> uint32_t {
-            if (!pl || pl->monitors.empty()) return 96;
-            for (const auto& m : pl->monitors) {
-                if (m.primary && m.dpi > 0) return m.dpi;
-            }
-            return pl->monitors.front().dpi > 0 ? pl->monitors.front().dpi : 96;
-        };
-        const uint32_t local_dpi = get_primary_dpi(topology_.get_peer_layout(local_id));
-        const uint32_t target_dpi = get_primary_dpi(topology_.get_peer_layout(cur));
-        const float dpi_comp = std::clamp(
-            static_cast<float>(target_dpi) / static_cast<float>(local_dpi), 0.5f, 2.0f);
-        scale *= dpi_comp;
+        int32_t cur_rx = 0, cur_ry = 0;
+        {
+            std::lock_guard<std::mutex> fl(focus_mutex_);
+            cur_rx = remote_cursor_x_;
+            cur_ry = remote_cursor_y_;
+        }
+        scale *= topology_.dpi_compensation_ratio(local_id, cur, cur_rx, cur_ry);
     }
 
     int32_t sdx = 0;
@@ -677,6 +673,17 @@ void DeskLinkApp::on_realtime_msg(const PeerId& from, MsgType type, const std::v
     if (type == MsgType::MouseMoveAbs) {
         MouseMoveAbsMsg m;
         if (deserialize(frame.data(), frame.size(), m)) {
+            if (m.seq != 0) {
+                std::lock_guard<std::mutex> fl(focus_mutex_);
+                auto it = last_rx_mouse_seq_.find(from);
+                if (it != last_rx_mouse_seq_.end()) {
+                    const int32_t diff = static_cast<int32_t>(m.seq - it->second);
+                    if (diff <= 0 && diff > -1000) {
+                        return; // Drop out-of-order stale UDP mouse packet
+                    }
+                }
+                last_rx_mouse_seq_[from] = m.seq;
+            }
             input_injector_.enqueue(m);
         }
     } else if (type == MsgType::MouseMoveRel) {
@@ -688,22 +695,29 @@ void DeskLinkApp::on_realtime_msg(const PeerId& from, MsgType type, const std::v
         AudioFrameMsg a;
         if (deserialize(frame.data(), frame.size(), a)) {
             audio_.on_remote_audio_frame(from, a);
-            const auto stats = audio_.get_peer_stats(from);
-            double rtt_ms = 0.0;
-            double loss_pct = 0.0;
-            for (const auto& p : peers_.peers()) {
-                if (p.id == from) {
-                    rtt_ms = p.telemetry.rtt_ms;
-                    loss_pct = p.telemetry.packet_loss_pct;
-                    break;
+            const uint64_t now_us = qpc_now_us();
+            bool sync_telemetry = false;
+            {
+                std::lock_guard<std::mutex> fl(focus_mutex_);
+                uint64_t& last_sync = last_audio_metrics_us_[from];
+                if (last_sync == 0 || (now_us >= last_sync && (now_us - last_sync) >= 500'000ULL)) {
+                    last_sync = now_us;
+                    sync_telemetry = true;
                 }
             }
-            audio_.update_peer_packet_loss(from, static_cast<float>(loss_pct));
-            const double frame_ms = a.sample_rate > 0
-                ? (static_cast<double>(a.frame_samples) * 1000.0 / static_cast<double>(a.sample_rate))
-                : 10.0;
-            const double e2e_ms = (rtt_ms * 0.5) + frame_ms + stats.jitter_depth_ms + stats.wasapi_period_ms;
-            peers_.update_audio_metrics(from, stats.jitter_depth_ms, e2e_ms);
+            if (sync_telemetry) {
+                const auto stats = audio_.get_peer_stats(from);
+                double rtt_ms = 0.0;
+                double loss_pct = 0.0;
+                if (peers_.get_peer_telemetry(from, rtt_ms, loss_pct)) {
+                    audio_.update_peer_packet_loss(from, static_cast<float>(loss_pct));
+                }
+                const double frame_ms = a.sample_rate > 0
+                    ? (static_cast<double>(a.frame_samples) * 1000.0 / static_cast<double>(a.sample_rate))
+                    : 10.0;
+                const double e2e_ms = (rtt_ms * 0.5) + frame_ms + stats.jitter_depth_ms + stats.wasapi_period_ms;
+                peers_.update_audio_metrics(from, stats.jitter_depth_ms, e2e_ms);
+            }
         }
     }
 }
@@ -742,11 +756,12 @@ void DeskLinkApp::on_control_msg(const PeerId& from, MsgType type, const std::ve
                 prev_target = active_peer_;
                 active_peer_ = local_id;
                 remote_controlling_peer_ = from;
+                last_rx_mouse_seq_.erase(from);
             }
             if (input_hook_.is_remote_capture()) {
                 topology_.reset_edge_accumulator();
-                input_hook_.set_remote_capture(false, 0, 0);
                 if (!headless_) overlay_.end_cursor_capture(0, 0, false);
+                input_hook_.set_remote_capture(false, 0, 0);
                 if (!prev_target.empty() && prev_target != local_id) {
                     FocusLeaveMsg leave{true};
                     peers_.send_control(prev_target, serialize(leave));
@@ -841,22 +856,33 @@ void DeskLinkApp::on_peer_state(const PeerId& peer_id, const PeerRuntimeInfo& in
         sync_topology_connected_peers();
         refresh_edge_strips();
 
-        std::lock_guard<std::mutex> lock(cfg_mutex_);
-        if (config_.audio.peer_routes.find(peer_id) == config_.audio.peer_routes.end()) {
-            AudioRouteConfig rc;
-            rc.receive_from_peer = config_.audio.hub_mode;
-            rc.send_to_peer = false;
-            rc.codec = config_.audio.default_codec;
-            rc.frame_us = config_.audio.frame_us;
-            rc.opus_bitrate_kbps = config_.audio.opus_bitrate_kbps;
-            config_.audio.peer_routes[peer_id] = rc;
+        AudioSettings updated_audio;
+        bool added_route = false;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            if (config_.audio.peer_routes.find(peer_id) == config_.audio.peer_routes.end()) {
+                AudioRouteConfig rc;
+                rc.receive_from_peer = config_.audio.hub_mode;
+                rc.send_to_peer = false;
+                rc.codec = config_.audio.default_codec;
+                rc.frame_us = config_.audio.frame_us;
+                rc.opus_bitrate_kbps = config_.audio.opus_bitrate_kbps;
+                config_.audio.peer_routes[peer_id] = rc;
+                updated_audio = config_.audio;
+                added_route = true;
+            }
+        }
+        if (added_route) {
+            audio_.apply_settings(updated_audio);
         }
     } else if (info.state == PeerConnectionState::Disconnected) {
         sync_topology_connected_peers();
         refresh_edge_strips();
+        audio_.on_peer_disconnected(peer_id);
         bool was_remote_ctrl = false;
         {
             std::lock_guard<std::mutex> fl(focus_mutex_);
+            last_rx_mouse_seq_.erase(peer_id);
             if (remote_controlling_peer_ == peer_id) {
                 remote_controlling_peer_.clear();
                 was_remote_ctrl = true;

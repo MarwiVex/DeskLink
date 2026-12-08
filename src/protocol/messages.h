@@ -138,8 +138,11 @@ struct FocusLeaveMsg {
     bool hide_cursor = true;
 };
 
+constexpr uint8_t kAudioStreamFlagDtxEnd = 0x80;
+constexpr uint8_t kAudioStreamIdMask = 0x7F;
+
 struct AudioFrameMsg {
-    uint8_t stream_id = 0; // 0 = system/app audio, 1 = microphone
+    uint8_t stream_id = 0; // Low 7 bits: 0 = system/app audio, 1 = microphone; bit 7 (0x80) = DTX/EOS tail
     AudioCodecType codec = AudioCodecType::Opus;
     uint32_t seq = 0;
     uint32_t sample_rate = 48000;

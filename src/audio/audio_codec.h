@@ -31,7 +31,8 @@ public:
               uint32_t sample_rate,
               uint8_t channels,
               uint32_t opus_bitrate_kbps,
-              uint32_t frame_us = 10000);
+              uint32_t frame_us = 10000,
+              bool is_voice = false);
     void set_opus_bitrate(uint32_t kbps);
     void set_packet_loss_perc(int pct);
 

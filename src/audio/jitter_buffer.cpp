@@ -13,9 +13,17 @@ AudioJitterBuffer::AudioJitterBuffer(uint32_t sample_rate, uint8_t channels, uin
     set_target_ms(target_ms);
 }
 
+void AudioJitterBuffer::sync_telemetry_unlocked() {
+    atomic_size_frames_.store(size_frames_, std::memory_order_relaxed);
+    atomic_target_total_frames_.store(target_frames_ + adaptive_extra_frames_, std::memory_order_relaxed);
+    atomic_underruns_.store(underrun_count_, std::memory_order_relaxed);
+    atomic_started_.store(started_, std::memory_order_relaxed);
+}
+
 void AudioJitterBuffer::set_target_ms(uint32_t target_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
     target_frames_ = static_cast<double>(sample_rate_) * static_cast<double>(std::clamp(target_ms, 2u, 100u)) / 1000.0;
+    sync_telemetry_unlocked();
 }
 
 void AudioJitterBuffer::reset() {
@@ -24,18 +32,28 @@ void AudioJitterBuffer::reset() {
     tail_frame_ = 0;
     size_frames_ = 0;
     started_ = false;
+    dtx_draining_ = false;
+    need_fade_in_ = true;
+    fade_in_pos_ = 0;
     avg_fill_frames_ = 0.0;
     read_frac_pos_ = 0.0;
     adaptive_extra_frames_ = 0.0;
     fade_out_pos_ = 0;
     empty_stall_frames_ = 0;
     last_frame_.fill(0.0f);
+    sync_telemetry_unlocked();
+}
+
+void AudioJitterBuffer::notify_dtx_pause() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    dtx_draining_ = true;
 }
 
 void AudioJitterBuffer::push_frame(const float* interleaved_samples, size_t frames_per_channel) {
     if (!interleaved_samples || frames_per_channel == 0) return;
     std::lock_guard<std::mutex> lock(mutex_);
 
+    dtx_draining_ = false;
     if (frames_per_channel > capacity_frames_) {
         interleaved_samples += (frames_per_channel - capacity_frames_) * channels_;
         frames_per_channel = capacity_frames_;
@@ -62,6 +80,7 @@ void AudioJitterBuffer::push_frame(const float* interleaved_samples, size_t fram
         }
         head_frame_ = (head_frame_ + drop_frames) % capacity_frames_;
         size_frames_ -= drop_frames;
+        avg_fill_frames_ = static_cast<double>(size_frames_);
         // Preserve fractional read phase (keep within [0, 1))
         if (read_frac_pos_ >= 1.0) {
             read_frac_pos_ -= std::floor(read_frac_pos_);
@@ -83,11 +102,14 @@ void AudioJitterBuffer::push_frame(const float* interleaved_samples, size_t fram
     const size_t preroll_frames = static_cast<size_t>(target_frames_ + adaptive_extra_frames_) + (sample_rate_ / 200);
     if (!started_ && size_frames_ >= preroll_frames) {
         started_ = true;
+        need_fade_in_ = true;
+        fade_in_pos_ = 0;
         avg_fill_frames_ = static_cast<double>(size_frames_);
     }
 
     // Slowly relax adaptive buffer growth if stream stays healthy
     adaptive_extra_frames_ = std::max(0.0, adaptive_extra_frames_ * 0.999);
+    sync_telemetry_unlocked();
 }
 
 size_t AudioJitterBuffer::pop_frames(float* out_interleaved, size_t requested_frames) {
@@ -122,16 +144,29 @@ size_t AudioJitterBuffer::pop_frames(float* out_interleaved, size_t requested_fr
     };
 
     if (size_frames_ == 0) {
+        read_frac_pos_ = 0.0;
+        write_fade_tail(0);
+        if (dtx_draining_) {
+            // Intentional VAD/DTX pause: settle cleanly without inflating latency or counting underruns
+            started_ = false;
+            dtx_draining_ = false;
+            need_fade_in_ = true;
+            fade_in_pos_ = 0;
+            empty_stall_frames_ = 0;
+            sync_telemetry_unlocked();
+            return 0;
+        }
         underrun_count_++;
         adaptive_extra_frames_ = std::min(static_cast<double>(sample_rate_) * 0.04,
                                           adaptive_extra_frames_ + static_cast<double>(sample_rate_) * 0.005);
-        read_frac_pos_ = 0.0;
-        write_fade_tail(0);
+        need_fade_in_ = true;
+        fade_in_pos_ = 0;
         empty_stall_frames_ += requested_frames;
         if (empty_stall_frames_ > max_stall_frames) {
             started_ = false;
             empty_stall_frames_ = 0;
         }
+        sync_telemetry_unlocked();
         return 0;
     }
 
@@ -141,28 +176,52 @@ size_t AudioJitterBuffer::pop_frames(float* out_interleaved, size_t requested_fr
     const double desired = target_frames_ + adaptive_extra_frames_ + static_cast<double>(sample_rate_ / 200);
     avg_fill_frames_ = avg_fill_frames_ * 0.98 + static_cast<double>(size_frames_) * 0.02;
 
-    // Gentle clock-drift compensation (+/-0.15% max pitch-imperceptible rate adjustment)
+    // Dual-slope clock-drift compensation: imperceptible +/-0.15% near target, faster catch-up up to +0.5% on Wi-Fi bursts
     const double err = avg_fill_frames_ - desired;
-    const double step = std::clamp(1.0 + err / (static_cast<double>(sample_rate_) * 4.0), 0.9985, 1.0015);
+    const double burst_thresh = std::max(desired, static_cast<double>(sample_rate_) * 0.025);
+    const double max_step = (err > burst_thresh) ? 1.005 : 1.0015;
+    const double denom = (err > burst_thresh) ? (static_cast<double>(sample_rate_) * 1.5) : (static_cast<double>(sample_rate_) * 4.0);
+    const double step = std::clamp(1.0 + err / denom, 0.9985, max_step);
 
     size_t produced = 0;
     for (size_t i = 0; i < requested_frames; ++i) {
         const size_t idx0 = static_cast<size_t>(read_frac_pos_);
         if (idx0 >= size_frames_) {
-            // Brief underrun mid-callback: smooth 2 ms fade-out and keep started_ = true for immediate resume
-            underrun_count_++;
-            adaptive_extra_frames_ = std::min(static_cast<double>(sample_rate_) * 0.04,
-                                              adaptive_extra_frames_ + static_cast<double>(sample_rate_) * 0.005);
             head_frame_ = (head_frame_ + size_frames_) % capacity_frames_;
             size_frames_ = 0;
             read_frac_pos_ = 0.0;
             write_fade_tail(i);
+            if (dtx_draining_) {
+                started_ = false;
+                dtx_draining_ = false;
+                need_fade_in_ = true;
+                fade_in_pos_ = 0;
+                empty_stall_frames_ = 0;
+                sync_telemetry_unlocked();
+                return produced;
+            }
+            underrun_count_++;
+            adaptive_extra_frames_ = std::min(static_cast<double>(sample_rate_) * 0.04,
+                                              adaptive_extra_frames_ + static_cast<double>(sample_rate_) * 0.005);
+            need_fade_in_ = true;
+            fade_in_pos_ = 0;
             empty_stall_frames_ += (requested_frames - i);
             if (empty_stall_frames_ > max_stall_frames) {
                 started_ = false;
                 empty_stall_frames_ = 0;
             }
+            sync_telemetry_unlocked();
             return produced;
+        }
+
+        float fade_in_gain = 1.0f;
+        if (need_fade_in_) {
+            ++fade_in_pos_;
+            fade_in_gain = static_cast<float>(fade_in_pos_) / static_cast<float>(fade_len);
+            if (fade_in_pos_ >= fade_len) {
+                need_fade_in_ = false;
+                fade_in_pos_ = 0;
+            }
         }
 
         const size_t idx1 = std::min(idx0 + 1, size_frames_ - 1);
@@ -172,7 +231,7 @@ size_t AudioJitterBuffer::pop_frames(float* out_interleaved, size_t requested_fr
         for (uint8_t ch = 0; ch < channels_; ++ch) {
             const float s0 = ring_[slot0 + ch];
             const float s1 = ring_[slot1 + ch];
-            const float val = s0 + (s1 - s0) * frac;
+            const float val = (s0 + (s1 - s0) * frac) * fade_in_gain;
             out_interleaved[i * channels_ + ch] = val;
             last_frame_[ch] = val;
         }
@@ -186,27 +245,26 @@ size_t AudioJitterBuffer::pop_frames(float* out_interleaved, size_t requested_fr
         size_frames_ -= consumed_frames;
         read_frac_pos_ -= static_cast<double>(consumed_frames);
     }
+    sync_telemetry_unlocked();
     return produced;
 }
 
 double AudioJitterBuffer::current_depth_ms() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return (static_cast<double>(size_frames_) * 1000.0) / static_cast<double>(sample_rate_);
+    return (static_cast<double>(atomic_size_frames_.load(std::memory_order_relaxed)) * 1000.0) /
+           static_cast<double>(sample_rate_);
 }
 
 double AudioJitterBuffer::target_depth_ms() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return ((target_frames_ + adaptive_extra_frames_) * 1000.0) / static_cast<double>(sample_rate_);
+    return (atomic_target_total_frames_.load(std::memory_order_relaxed) * 1000.0) /
+           static_cast<double>(sample_rate_);
 }
 
 uint64_t AudioJitterBuffer::underruns() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return underrun_count_;
+    return atomic_underruns_.load(std::memory_order_relaxed);
 }
 
 bool AudioJitterBuffer::is_started() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return started_;
+    return atomic_started_.load(std::memory_order_relaxed);
 }
 
 } // namespace desklink

@@ -1,6 +1,8 @@
 #include "audio/audio_codec.h"
 #include "audio/audio_engine.h"
+#include "audio/audio_playback.h"
 #include "audio/jitter_buffer.h"
+#include "network/telemetry.h"
 
 #include <cmath>
 #include <iostream>
@@ -246,6 +248,104 @@ int main() {
         m.seq = 1u; // Wrap-around across 0 with 1 lost packet (seq 0) -> concealed + decoded
         engine.on_remote_audio_frame("peer-a", m);
         engine.stop();
+    }
+
+    // 12. C1-continuous soft-clipper (no discontinuity step at 0.98)
+    {
+        CHECK(std::abs(AudioPlayback::soft_clip(0.95f) - 0.95f) < 1e-6f);
+        CHECK(std::abs(AudioPlayback::soft_clip(0.9801f) - AudioPlayback::soft_clip(0.9800f)) < 0.001f);
+        CHECK(AudioPlayback::soft_clip(1.5f) <= 1.0f && AudioPlayback::soft_clip(1.5f) > 0.95f);
+        CHECK(AudioPlayback::soft_clip(-1.5f) >= -1.0f && AudioPlayback::soft_clip(-1.5f) < -0.95f);
+    }
+
+    // 13. StereoResampler bounded max_out_frames across 48->96, 48->88.2, 48->44.1, 44.1->48
+    {
+        struct Case { uint32_t src; uint32_t dst; size_t out_frames; };
+        const Case cases[] = {
+            {48000, 96000, 960},
+            {48000, 88200, 882},
+            {48000, 44100, 441},
+            {44100, 48000, 480},
+        };
+        for (const auto& tc : cases) {
+            StereoResampler r;
+            std::vector<float> in_buf, out_buf;
+            for (int cb = 0; cb < 50; ++cb) {
+                const size_t need = r.required_input_frames(tc.out_frames, tc.src, tc.dst);
+                in_buf.assign(need * 2, 0.25f);
+                out_buf.clear();
+                r.process(in_buf.data(), need, tc.src, tc.dst, out_buf, tc.out_frames);
+                CHECK(out_buf.size() == tc.out_frames * 2);
+            }
+        }
+    }
+
+    // 14. DTX/EOS graceful pause (zero underruns, zero latency inflation) & resume fade-in
+    {
+        AudioJitterBuffer jb_dtx(48000, kAudioChannels, 10);
+        std::vector<float> dc(kFrameSamples * kAudioChannels, 0.6f);
+        jb_dtx.push_frame(dc.data(), kFrameSamples);
+        jb_dtx.push_frame(dc.data(), kFrameSamples);
+        CHECK(jb_dtx.is_started());
+
+        std::vector<float> out(kFrameSamples * kAudioChannels, 0.0f);
+        CHECK(jb_dtx.pop_frames(out.data(), kFrameSamples) == kFrameSamples);
+        jb_dtx.notify_dtx_pause();
+        jb_dtx.pop_frames(out.data(), kFrameSamples);
+        jb_dtx.pop_frames(out.data(), kFrameSamples);
+        CHECK(jb_dtx.underruns() == 0);
+        CHECK(!jb_dtx.is_started());
+        CHECK(jb_dtx.target_depth_ms() < 10.5);
+    }
+
+    // 15. AudioEngine reorder buffer + reconnect sequence self-healing & PeerTelemetry windowed loss
+    {
+        AudioEngine eng;
+        AudioSettings cfg;
+        cfg.enabled = true;
+        cfg.hub_mode = true;
+        cfg.mic_enabled = false;
+        CHECK(eng.start(cfg, nullptr, nullptr));
+
+        AudioFrameMsg m;
+        m.stream_id = 0;
+        m.codec = AudioCodecType::PCM16;
+        m.sample_rate = 48000;
+        m.channels = kAudioChannels;
+        m.frame_samples = kFrameSamples;
+        m.payload = pcm_bytes;
+
+        m.seq = 50000;
+        eng.on_remote_audio_frame("peer-r", m);
+        m.seq = 1; // Peer restarted -> diff = -49999 < -100 -> must resync and decode
+        eng.on_remote_audio_frame("peer-r", m);
+        m.seq = 3; // Out-of-order: 3 arrives before 2
+        eng.on_remote_audio_frame("peer-r", m);
+        m.seq = 2;
+        eng.on_remote_audio_frame("peer-r", m);
+        eng.stop();
+
+        PeerTelemetry tel;
+        uint64_t t = 1'000'000ULL;
+        tel.tick(t);
+        tel.record_udp_arrival(UdpStreamKind::AudioSys, 1, 0, t, 100);
+        tel.record_udp_arrival(UdpStreamKind::AudioSys, 5, 0, t + 10000, 100); // 3 lost
+        t += 1'100'000ULL;
+        tel.tick(t);
+        CHECK(tel.snapshot().packet_loss_pct > 20.0);
+        // Clean traffic resumes across subsequent windows -> windowed loss decays
+        for (uint32_t s = 6; s < 106; ++s) {
+            tel.record_udp_arrival(UdpStreamKind::AudioSys, s, 0, t + s * 10000ULL, 100);
+        }
+        t += 1'100'000ULL;
+        tel.tick(t);
+        CHECK(tel.snapshot().packet_loss_pct < 50.0);
+        for (uint32_t s = 106; s < 206; ++s) {
+            tel.record_udp_arrival(UdpStreamKind::AudioSys, s, 0, t + s * 10000ULL, 100);
+        }
+        t += 1'100'000ULL;
+        tel.tick(t);
+        CHECK(tel.snapshot().packet_loss_pct < 35.0);
     }
 
     std::cout << "test_audio PASSED\n";

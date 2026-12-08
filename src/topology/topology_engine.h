@@ -57,6 +57,8 @@ public:
 
     void set_peer_sensitivity(const PeerId& id, float sensitivity);
     float peer_sensitivity(const PeerId& id) const;
+    float dpi_compensation_ratio(const PeerId& from_peer, const PeerId& to_peer,
+                                 int32_t to_os_x, int32_t to_os_y) const;
 
     std::vector<CanvasMonitorRect> all_canvas_monitors() const;
     std::optional<PeerLayout> get_peer_layout(const PeerId& id) const;

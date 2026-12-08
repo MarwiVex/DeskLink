@@ -30,64 +30,21 @@ std::vector<float> make_fade_out_frame(const std::vector<float>& prev_pcm,
     }
     return out;
 }
-} // namespace
-
-StereoDecimator2x::StereoDecimator2x() {
-    constexpr double kPi = 3.14159265358979323846;
-    constexpr double kFc = 0.215; // ~20.64 kHz cutoff relative to 96 kHz input rate
-    constexpr size_t kCenter = (kNumTaps - 1) / 2;
-    double sum = 0.0;
-    std::array<double, kNumTaps> raw{};
-    for (size_t k = 0; k < kNumTaps; ++k) {
-        const double n = static_cast<double>(k) - static_cast<double>(kCenter);
-        const double sinc = (k == kCenter)
-            ? (2.0 * kFc)
-            : (std::sin(2.0 * kPi * kFc * n) / (kPi * n));
-        const double win = 0.42
-            - 0.5 * std::cos(2.0 * kPi * static_cast<double>(k) / static_cast<double>(kNumTaps - 1))
-            + 0.08 * std::cos(4.0 * kPi * static_cast<double>(k) / static_cast<double>(kNumTaps - 1));
-        raw[k] = sinc * win;
-        sum += raw[k];
-    }
-    for (size_t k = 0; k < kNumTaps; ++k) {
-        coeffs_[k] = static_cast<float>(raw[k] / sum);
-    }
-    hist_.reserve(4096);
-    reset();
-}
-
-void StereoDecimator2x::reset() {
-    hist_.assign((kNumTaps - 1) * 2, 0.0f);
-}
-
-void StereoDecimator2x::process(const float* in_96k_stereo, size_t in_frames, std::vector<float>& out_48k_stereo) {
-    out_48k_stereo.clear();
-    if (!in_96k_stereo || in_frames == 0) return;
-
-    hist_.insert(hist_.end(), in_96k_stereo, in_96k_stereo + in_frames * 2);
-    const size_t total_frames = hist_.size() / 2;
-    out_48k_stereo.reserve((in_frames / 2 + 1) * 2);
-
-    size_t pos = 0;
-    for (; pos + kNumTaps <= total_frames; pos += 2) {
-        float acc_l = 0.0f;
-        float acc_r = 0.0f;
-        for (size_t k = 0; k < kNumTaps; ++k) {
-            const float h = coeffs_[k];
-            const size_t idx = (pos + k) * 2;
-            acc_l += hist_[idx] * h;
-            acc_r += hist_[idx + 1] * h;
+void apply_fade_in_inplace(std::vector<float>& pcm, uint8_t channels, uint32_t sample_rate) {
+    const size_t ch = std::max<size_t>(1, channels);
+    const size_t total_frames = pcm.size() / ch;
+    if (total_frames == 0) return;
+    const size_t ramp = std::min<size_t>(
+        total_frames,
+        std::max<size_t>(1, (static_cast<size_t>(std::max<uint32_t>(8000, sample_rate)) * 2) / 1000));
+    for (size_t i = 0; i < ramp; ++i) {
+        const float g = static_cast<float>(i + 1) / static_cast<float>(ramp + 1);
+        for (size_t c = 0; c < ch; ++c) {
+            pcm[i * ch + c] *= g;
         }
-        out_48k_stereo.push_back(acc_l);
-        out_48k_stereo.push_back(acc_r);
     }
-
-    const size_t rem_samples = (total_frames - pos) * 2;
-    if (pos > 0 && rem_samples > 0) {
-        std::memmove(hist_.data(), hist_.data() + pos * 2, rem_samples * sizeof(float));
-    }
-    hist_.resize(rem_samples);
 }
+} // namespace
 
 AudioEngine::~AudioEngine() {
     stop();
@@ -121,14 +78,22 @@ bool AudioEngine::start(const AudioSettings& settings,
     const uint32_t pcm_rate = (settings.sample_rate == 96000) ? 96000 : 48000;
     {
         std::lock_guard<std::mutex> sl(sys_enc_mutex_);
-        sys_enc_opus_.init(AudioCodecType::Opus, 48000, kAudioChannels, settings.opus_bitrate_kbps, settings.frame_us);
-        sys_enc_pcm16_.init(AudioCodecType::PCM16, pcm_rate, kAudioChannels, 0, settings.frame_us);
-        sys_enc_pcm24_.init(AudioCodecType::PCM24, pcm_rate, kAudioChannels, 0, settings.frame_us);
+        sys_enc_opus_.init(AudioCodecType::Opus, 48000, kAudioChannels, settings.opus_bitrate_kbps, settings.frame_us, false);
+        sys_enc_pcm16_.init(AudioCodecType::PCM16, pcm_rate, kAudioChannels, 0, settings.frame_us, false);
+        sys_enc_pcm24_.init(AudioCodecType::PCM24, pcm_rate, kAudioChannels, 0, settings.frame_us, false);
         sys_decimator_.reset();
+        peer_sys_seq_.clear();
+        sys_work_buf_.reserve(4096);
+        sys_opus_48k_buf_.reserve(4096);
+        sys_opus_payload_.reserve(4096);
+        sys_pcm16_payload_.reserve(2048);
+        sys_pcm24_payload_.reserve(2048);
     }
     {
         std::lock_guard<std::mutex> ml(mic_enc_mutex_);
-        mic_enc_opus_.init(AudioCodecType::Opus, 48000, kAudioChannels, 64, settings.frame_us);
+        mic_enc_opus_.init(AudioCodecType::Opus, 48000, kAudioChannels, 64, settings.frame_us, true);
+        peer_mic_seq_.clear();
+        mic_payload_.reserve(4096);
     }
 
     last_voice_us_ = qpc_now_us();
@@ -300,7 +265,7 @@ void AudioEngine::apply_settings(const AudioSettings& settings) {
     }
     if (frame_us_changed) {
         std::lock_guard<std::mutex> ml(mic_enc_mutex_);
-        mic_enc_opus_.init(AudioCodecType::Opus, 48000, kAudioChannels, 64, settings.frame_us);
+        mic_enc_opus_.init(AudioCodecType::Opus, 48000, kAudioChannels, 64, settings.frame_us, true);
         mic_enc_opus_.set_packet_loss_perc(eff_loss_pct);
     }
     sys_capture_.set_frame_us(settings.frame_us);
@@ -329,6 +294,11 @@ void AudioEngine::apply_settings(const AudioSettings& settings) {
     }
 }
 
+void AudioEngine::set_local_peer_id(const PeerId& peer_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    local_peer_id_ = peer_id;
+}
+
 void AudioEngine::set_focused_peer(const PeerId& peer_id) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -339,6 +309,35 @@ void AudioEngine::set_focused_peer(const PeerId& peer_id) {
 
 void AudioEngine::set_mic_ptt_pressed(bool pressed) {
     mic_ptt_pressed_.store(pressed, std::memory_order_release);
+}
+
+void AudioEngine::on_peer_disconnected(const PeerId& peer_id) {
+    if (peer_id.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        peer_loss_pct_.erase(peer_id);
+    }
+    {
+        std::lock_guard<std::mutex> sl(sys_enc_mutex_);
+        peer_sys_seq_.erase(peer_id);
+    }
+    {
+        std::lock_guard<std::mutex> ml(mic_enc_mutex_);
+        peer_mic_seq_.erase(peer_id);
+    }
+    {
+        std::lock_guard<std::mutex> dlock(dec_mutex_);
+        const std::string prefix = peer_id + ":";
+        for (auto it = decoders_.begin(); it != decoders_.end();) {
+            if (it->first.compare(0, prefix.size(), prefix) == 0) {
+                it = decoders_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    main_playback_.remove_peer(peer_id);
+    mic_playback_.remove_peer(peer_id);
 }
 
 void AudioEngine::on_local_system_pcm(const float* pcm, uint16_t frames_per_ch) {
@@ -353,101 +352,122 @@ void AudioEngine::on_local_system_pcm(const float* pcm, uint16_t frames_per_ch) 
     const uint32_t cap_rate = actual_cap_rate_.load(std::memory_order_acquire);
     const uint64_t now_us = qpc_now_us();
 
-    // VAD / DTX gating (-70 dBFS threshold, 200 ms hold window, subtle comfort noise)
-    std::vector<float> work_buf;
+    std::lock_guard<std::mutex> sl(sys_enc_mutex_);
+
     const float* send_pcm = pcm;
+    bool dtx_end = false;
     if (s.vad_enabled) {
         const float dbfs = compute_rms_dbfs(pcm, frames_per_ch, kAudioChannels);
         if (dbfs >= s.vad_threshold_dbfs) {
             last_voice_us_ = now_us;
             if (vad_gated_) {
                 vad_gated_ = false;
-                // 3 ms soft fade-in on resume using actual capture sample rate
                 const size_t ramp_frames = std::min<size_t>(
                     frames_per_ch,
-                    (static_cast<size_t>(cap_rate) * 3) / 1000);
-                work_buf.assign(pcm, pcm + static_cast<size_t>(frames_per_ch) * kAudioChannels);
+                    std::max<size_t>(1, (static_cast<size_t>(cap_rate) * 3) / 1000));
+                sys_work_buf_.assign(pcm, pcm + static_cast<size_t>(frames_per_ch) * kAudioChannels);
                 for (size_t i = 0; i < ramp_frames; ++i) {
-                    const float g = static_cast<float>(i) / static_cast<float>(std::max<size_t>(1, ramp_frames));
-                    work_buf[i * 2] *= g;
-                    work_buf[i * 2 + 1] *= g;
+                    const float g = static_cast<float>(i + 1) / static_cast<float>(ramp_frames + 1);
+                    sys_work_buf_[i * 2] *= g;
+                    sys_work_buf_[i * 2 + 1] *= g;
                 }
-                send_pcm = work_buf.data();
+                send_pcm = sys_work_buf_.data();
             }
         } else {
             const uint64_t silent_ms = (now_us >= last_voice_us_) ? ((now_us - last_voice_us_) / 1000ULL) : 0ULL;
             if (silent_ms > s.vad_hold_ms) {
+                if (vad_gated_) {
+                    return; // Already paused
+                }
+                // Fade out smoothly on the final DTX tail frame before pausing UDP stream
                 vad_gated_ = true;
-                return; // Pause UDP transmission while silent
-            }
-            if (s.comfort_noise_enabled) {
-                // Inject ultra-quiet -85 dBFS dithered comfort noise while holding tail
-                work_buf.assign(pcm, pcm + static_cast<size_t>(frames_per_ch) * kAudioChannels);
+                dtx_end = true;
+                const size_t ramp_frames = std::min<size_t>(
+                    frames_per_ch,
+                    std::max<size_t>(1, (static_cast<size_t>(cap_rate) * 3) / 1000));
+                sys_work_buf_.assign(pcm, pcm + static_cast<size_t>(frames_per_ch) * kAudioChannels);
+                for (size_t i = 0; i < ramp_frames; ++i) {
+                    const float g = 1.0f - static_cast<float>(i + 1) / static_cast<float>(ramp_frames + 1);
+                    sys_work_buf_[i * 2] *= g;
+                    sys_work_buf_[i * 2 + 1] *= g;
+                }
+                for (size_t i = ramp_frames; i < frames_per_ch; ++i) {
+                    sys_work_buf_[i * 2] = 0.0f;
+                    sys_work_buf_[i * 2 + 1] = 0.0f;
+                }
+                send_pcm = sys_work_buf_.data();
+            } else if (s.comfort_noise_enabled) {
+                sys_work_buf_.assign(pcm, pcm + static_cast<size_t>(frames_per_ch) * kAudioChannels);
                 constexpr float kNoiseAmp = 0.000056f; // ~-85 dBFS
-                for (float& sample : work_buf) {
+                for (float& sample : sys_work_buf_) {
                     cng_lfsr_ = cng_lfsr_ * 1664525u + 1013904223u;
                     const float n = (static_cast<float>((cng_lfsr_ >> 16) & 0xFFFF) / 32768.0f) - 1.0f;
                     sample += n * kNoiseAmp;
                 }
-                send_pcm = work_buf.data();
+                send_pcm = sys_work_buf_.data();
             }
         }
     }
 
-    std::vector<float> opus_48k_buf;
-    std::vector<uint8_t> opus_payload;
-    std::vector<uint8_t> pcm16_payload;
-    std::vector<uint8_t> pcm24_payload;
     bool has_opus = false;
-    bool has_pcm16 = false;
-    bool has_pcm24 = false;
     uint16_t opus_frames_per_ch = frames_per_ch;
-    const uint32_t seq = sys_seq_.fetch_add(1, std::memory_order_relaxed);
+    constexpr uint16_t kMaxPcmChunkFrames = 192; // <= 1152 B @ PCM24 / 768 B @ PCM16 -> zero IP fragmentation
 
     for (const auto& [pid, rc] : s.peer_routes) {
         if (!rc.send_to_peer) continue;
 
-        AudioFrameMsg msg;
-        msg.stream_id = 0;
-        msg.codec = rc.codec;
-        msg.seq = seq;
-        msg.sample_rate = (rc.codec == AudioCodecType::Opus) ? 48000 : cap_rate;
-        msg.channels = kAudioChannels;
-        msg.frame_samples = frames_per_ch;
-        msg.timestamp_us = now_us;
-
-        if (rc.codec == AudioCodecType::PCM24) {
-            if (!has_pcm24) {
-                std::lock_guard<std::mutex> sl(sys_enc_mutex_);
-                has_pcm24 = sys_enc_pcm24_.encode(send_pcm, frames_per_ch, pcm24_payload);
-            }
-            if (!has_pcm24) continue;
-            msg.payload = pcm24_payload;
-        } else if (rc.codec == AudioCodecType::PCM16) {
-            if (!has_pcm16) {
-                std::lock_guard<std::mutex> sl(sys_enc_mutex_);
-                has_pcm16 = sys_enc_pcm16_.encode(send_pcm, frames_per_ch, pcm16_payload);
-            }
-            if (!has_pcm16) continue;
-            msg.payload = pcm16_payload;
-        } else {
-            if (!has_opus) {
-                std::lock_guard<std::mutex> sl(sys_enc_mutex_);
-                if (cap_rate == 96000) {
-                    sys_decimator_.process(send_pcm, frames_per_ch, opus_48k_buf);
-                    opus_frames_per_ch = static_cast<uint16_t>(opus_48k_buf.size() / kAudioChannels);
-                    if (opus_frames_per_ch > 0) {
-                        has_opus = sys_enc_opus_.encode(opus_48k_buf.data(), opus_frames_per_ch, opus_payload);
-                    }
-                } else {
-                    opus_frames_per_ch = frames_per_ch;
-                    has_opus = sys_enc_opus_.encode(send_pcm, frames_per_ch, opus_payload);
+        if (rc.codec == AudioCodecType::PCM16 || rc.codec == AudioCodecType::PCM24) {
+            AudioCodec& enc = (rc.codec == AudioCodecType::PCM24) ? sys_enc_pcm24_ : sys_enc_pcm16_;
+            std::vector<uint8_t>& buf = (rc.codec == AudioCodecType::PCM24) ? sys_pcm24_payload_ : sys_pcm16_payload_;
+            uint16_t off = 0;
+            while (off < frames_per_ch) {
+                const uint16_t chunk_f = std::min<uint16_t>(kMaxPcmChunkFrames, frames_per_ch - off);
+                const bool is_last = (off + chunk_f >= frames_per_ch);
+                if (!enc.encode(send_pcm + static_cast<size_t>(off) * kAudioChannels, chunk_f, buf)) {
+                    break;
                 }
+                AudioFrameMsg msg;
+                msg.stream_id = (is_last && dtx_end) ? kAudioStreamFlagDtxEnd : 0;
+                msg.codec = rc.codec;
+                uint32_t& pseq = peer_sys_seq_[pid];
+                if (pseq == 0) pseq = 1;
+                msg.seq = pseq++;
+                msg.sample_rate = cap_rate;
+                msg.channels = kAudioChannels;
+                msg.frame_samples = chunk_f;
+                msg.timestamp_us = now_us + (static_cast<uint64_t>(off) * 1'000'000ULL) / std::max<uint32_t>(1, cap_rate);
+                msg.payload = buf;
+                sender_(pid, msg);
+                off = static_cast<uint16_t>(off + chunk_f);
             }
-            if (!has_opus) continue;
-            msg.frame_samples = opus_frames_per_ch;
-            msg.payload = opus_payload;
+            continue;
         }
+
+        if (!has_opus) {
+            if (cap_rate == 96000) {
+                sys_decimator_.process(send_pcm, frames_per_ch, sys_opus_48k_buf_);
+                opus_frames_per_ch = static_cast<uint16_t>(sys_opus_48k_buf_.size() / kAudioChannels);
+                if (opus_frames_per_ch > 0) {
+                    has_opus = sys_enc_opus_.encode(sys_opus_48k_buf_.data(), opus_frames_per_ch, sys_opus_payload_);
+                }
+            } else {
+                opus_frames_per_ch = frames_per_ch;
+                has_opus = sys_enc_opus_.encode(send_pcm, frames_per_ch, sys_opus_payload_);
+            }
+        }
+        if (!has_opus) continue;
+
+        AudioFrameMsg msg;
+        msg.stream_id = dtx_end ? kAudioStreamFlagDtxEnd : 0;
+        msg.codec = AudioCodecType::Opus;
+        uint32_t& pseq = peer_sys_seq_[pid];
+        if (pseq == 0) pseq = 1;
+        msg.seq = pseq++;
+        msg.sample_rate = 48000;
+        msg.channels = kAudioChannels;
+        msg.frame_samples = opus_frames_per_ch;
+        msg.timestamp_us = now_us;
+        msg.payload = sys_opus_payload_;
         sender_(pid, msg);
     }
 }
@@ -457,36 +477,123 @@ void AudioEngine::on_local_mic_pcm(const float* pcm, uint16_t frames_per_ch) {
 
     AudioSettings s;
     PeerId focus;
+    PeerId local_id;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         s = settings_;
         focus = focused_peer_;
+        local_id = local_peer_id_;
     }
     if (!s.mic_enabled) return;
     if (s.mic_ptt_only && !mic_ptt_pressed_.load(std::memory_order_acquire)) return;
+    if (s.mic_follow_focus && (focus.empty() || focus == local_id)) return;
 
-    std::vector<uint8_t> payload;
-    {
-        std::lock_guard<std::mutex> ml(mic_enc_mutex_);
-        if (!mic_enc_opus_.encode(pcm, frames_per_ch, payload)) return;
-    }
+    std::lock_guard<std::mutex> ml(mic_enc_mutex_);
+    if (!mic_enc_opus_.encode(pcm, frames_per_ch, mic_payload_)) return;
 
-    AudioFrameMsg msg;
-    msg.stream_id = 1;
-    msg.codec = AudioCodecType::Opus;
-    msg.seq = mic_seq_.fetch_add(1, std::memory_order_relaxed);
-    msg.sample_rate = 48000;
-    msg.channels = kAudioChannels;
-    msg.frame_samples = frames_per_ch;
-    msg.timestamp_us = qpc_now_us();
-    msg.payload = std::move(payload);
+    const uint64_t now_us = qpc_now_us();
+    auto send_to = [&](const PeerId& target) {
+        AudioFrameMsg msg;
+        msg.stream_id = 1;
+        msg.codec = AudioCodecType::Opus;
+        uint32_t& pseq = peer_mic_seq_[target];
+        if (pseq == 0) pseq = 1;
+        msg.seq = pseq++;
+        msg.sample_rate = 48000;
+        msg.channels = kAudioChannels;
+        msg.frame_samples = frames_per_ch;
+        msg.timestamp_us = now_us;
+        msg.payload = mic_payload_;
+        sender_(target, msg);
+    };
 
     if (s.mic_follow_focus) {
-        if (!focus.empty()) sender_(focus, msg);
+        send_to(focus);
     } else {
         for (const auto& [pid, rc] : s.peer_routes) {
-            if (rc.send_to_peer) sender_(pid, msg);
+            if (rc.send_to_peer) send_to(pid);
         }
+    }
+}
+
+void AudioEngine::decode_ordered_frame_unlocked(DecoderState& dec,
+                                                const AudioFrameMsg& frame,
+                                                std::vector<DecodedOutputChunk>& out_chunks,
+                                                bool& out_fec_used) {
+    const uint32_t lost_total = dec.has_seq
+        ? static_cast<uint32_t>(static_cast<int32_t>(frame.seq - dec.last_seq) - 1)
+        : 0u;
+    const bool dtx_end = (frame.stream_id & kAudioStreamFlagDtxEnd) != 0;
+
+    if (frame.codec == AudioCodecType::Opus) {
+        if (lost_total > 0) {
+            if (lost_total <= 4) {
+                for (uint32_t i = 0; i + 1 < lost_total; ++i) {
+                    DecodedOutputChunk chunk;
+                    if (dec.codec.decode_plc(frame.frame_samples, chunk.pcm)) {
+                        out_chunks.push_back(std::move(chunk));
+                    }
+                }
+                DecodedOutputChunk fec_chunk;
+                if (dec.codec.decode_fec(frame.payload.data(), frame.payload.size(), frame.frame_samples, fec_chunk.pcm)) {
+                    out_chunks.push_back(std::move(fec_chunk));
+                    out_fec_used = true;
+                } else {
+                    DecodedOutputChunk plc_chunk;
+                    if (dec.codec.decode_plc(frame.frame_samples, plc_chunk.pcm)) {
+                        out_chunks.push_back(std::move(plc_chunk));
+                    }
+                }
+            } else {
+                DecodedOutputChunk plc_chunk;
+                if (dec.codec.decode_plc(frame.frame_samples, plc_chunk.pcm)) {
+                    out_chunks.push_back(std::move(plc_chunk));
+                }
+            }
+        }
+
+        DecodedOutputChunk cur;
+        cur.dtx_end = dtx_end;
+        if (!dec.codec.decode(frame.payload.data(), frame.payload.size(), frame.frame_samples, cur.pcm)) {
+            return;
+        }
+        dec.last_seq = frame.seq;
+        dec.has_seq = true;
+        dec.last_pcm = cur.pcm;
+        dec.need_fade_in = false;
+        out_chunks.push_back(std::move(cur));
+    } else {
+        DecodedOutputChunk cur;
+        cur.dtx_end = dtx_end;
+        if (!dec.codec.decode(frame.payload.data(), frame.payload.size(), frame.frame_samples, cur.pcm)) {
+            return;
+        }
+        if (lost_total > 0) {
+            if (lost_total <= 4) {
+                for (uint32_t i = 0; i < lost_total; ++i) {
+                    DecodedOutputChunk gap;
+                    if (i == 0) {
+                        gap.pcm = make_fade_out_frame(dec.last_pcm, frame.frame_samples, frame.channels, frame.sample_rate);
+                    } else {
+                        gap.pcm.assign(static_cast<size_t>(frame.frame_samples) * frame.channels, 0.0f);
+                    }
+                    out_chunks.push_back(std::move(gap));
+                }
+            } else if (!dec.last_pcm.empty()) {
+                DecodedOutputChunk gap;
+                gap.pcm = make_fade_out_frame(dec.last_pcm, frame.frame_samples, frame.channels, frame.sample_rate);
+                out_chunks.push_back(std::move(gap));
+            }
+            dec.need_fade_in = true;
+        }
+        if (dec.need_fade_in) {
+            apply_fade_in_inplace(cur.pcm, frame.channels, frame.sample_rate);
+            dec.need_fade_in = false;
+        }
+        dec.last_seq = frame.seq;
+        dec.has_seq = true;
+        dec.last_pcm = cur.pcm;
+        out_chunks.push_back(std::move(cur));
     }
 }
 
@@ -494,6 +601,7 @@ void AudioEngine::on_remote_audio_frame(const PeerId& from_peer, const AudioFram
     if (!running_.load(std::memory_order_acquire)) return;
     if (frame.channels != kAudioChannels || frame.frame_samples == 0) return;
 
+    const uint8_t stream_id = frame.stream_id & kAudioStreamIdMask;
     bool allow_rx = true;
     bool route_mic_to_cable = false;
     {
@@ -507,12 +615,12 @@ void AudioEngine::on_remote_audio_frame(const PeerId& from_peer, const AudioFram
         }
         route_mic_to_cable = !settings_.mic_output_device_id.empty();
     }
-    if (frame.stream_id == 0 && !allow_rx) return;
+    if (!allow_rx) return;
 
-    const std::string key = from_peer + ":" + std::to_string(frame.stream_id);
-    std::vector<float> pcm;
-    std::vector<std::vector<float>> recovered_frames;
+    const std::string key = from_peer + ":" + std::to_string(stream_id);
+    std::vector<DecodedOutputChunk> out_chunks;
     bool fec_used = false;
+    const uint64_t now_us = qpc_now_us();
 
     {
         std::lock_guard<std::mutex> dlock(dec_mutex_);
@@ -524,91 +632,73 @@ void AudioEngine::on_remote_audio_frame(const PeerId& from_peer, const AudioFram
             dec->codec.init(frame.codec, frame.sample_rate, frame.channels, 256);
         }
 
-        uint32_t lost_total = 0;
         if (dec->has_seq) {
-            // Serial number arithmetic handles uint32_t sequence wrap-around cleanly
             const int32_t diff = static_cast<int32_t>(frame.seq - dec->last_seq);
             if (diff <= 0) {
-                return; // Ignore stale duplicate/late UDP frame
+                if (diff > -100) {
+                    return; // Duplicate or stale out-of-order frame already surpassed
+                }
+                // Remote peer restarted sequence -> resync automatically
+                dec->has_seq = false;
+                dec->reorder_buf.clear();
+                dec->need_fade_in = true;
             }
-            lost_total = static_cast<uint32_t>(diff - 1);
         }
 
-        if (frame.codec == AudioCodecType::Opus) {
-            if (lost_total > 0) {
-                if (lost_total <= 4) {
-                    // Earlier lost frames -> PLC
-                    for (uint32_t i = 0; i + 1 < lost_total; ++i) {
-                        std::vector<float> plc;
-                        if (dec->codec.decode_plc(frame.frame_samples, plc)) {
-                            recovered_frames.push_back(std::move(plc));
-                        }
-                    }
-                    // Immediately preceding lost frame (N-1) -> In-Band FEC from current packet N (with PLC fallback)
-                    std::vector<float> fec;
-                    if (dec->codec.decode_fec(frame.payload.data(), frame.payload.size(), frame.frame_samples, fec)) {
-                        recovered_frames.push_back(std::move(fec));
-                        fec_used = true;
-                    } else {
-                        std::vector<float> plc;
-                        if (dec->codec.decode_plc(frame.frame_samples, plc)) {
-                            recovered_frames.push_back(std::move(plc));
-                        }
-                    }
-                } else {
-                    // Bound recovery cleanly on burst gaps > 4 packets
-                    std::vector<float> plc;
-                    if (dec->codec.decode_plc(frame.frame_samples, plc)) {
-                        recovered_frames.push_back(std::move(plc));
-                    }
-                }
-            }
-
-            if (!dec->codec.decode(frame.payload.data(), frame.payload.size(), frame.frame_samples, pcm)) {
-                return;
+        if (!dec->has_seq || frame.seq == dec->last_seq + 1) {
+            decode_ordered_frame_unlocked(*dec, frame, out_chunks, fec_used);
+            while (!dec->reorder_buf.empty() && dec->has_seq &&
+                   dec->reorder_buf.begin()->first == dec->last_seq + 1) {
+                PendingAudioFrame nxt = std::move(dec->reorder_buf.begin()->second);
+                dec->reorder_buf.erase(dec->reorder_buf.begin());
+                decode_ordered_frame_unlocked(*dec, nxt.frame, out_chunks, fec_used);
             }
         } else {
-            // Validate & decode PCM16/PCM24 before modifying sequence or generating gap concealment
-            if (!dec->codec.decode(frame.payload.data(), frame.payload.size(), frame.frame_samples, pcm)) {
-                return;
-            }
-            if (lost_total > 0) {
-                if (lost_total <= 4) {
-                    for (uint32_t i = 0; i < lost_total; ++i) {
-                        if (i == 0) {
-                            recovered_frames.push_back(
-                                make_fade_out_frame(dec->last_pcm, frame.frame_samples, frame.channels, frame.sample_rate));
-                        } else {
-                            recovered_frames.emplace_back(
-                                static_cast<size_t>(frame.frame_samples) * frame.channels, 0.0f);
-                        }
+            const int32_t diff = static_cast<int32_t>(frame.seq - dec->last_seq);
+            if (diff > 1 && diff <= 4) {
+                auto& entry = dec->reorder_buf[frame.seq];
+                entry.frame = frame;
+                entry.rx_us = now_us;
+
+                bool should_flush = (dec->reorder_buf.size() >= 2);
+                if (!should_flush && !dec->reorder_buf.empty()) {
+                    const uint64_t oldest_us = dec->reorder_buf.begin()->second.rx_us;
+                    if (now_us >= oldest_us && (now_us - oldest_us) >= 15'000ULL) {
+                        should_flush = true;
                     }
-                } else if (!dec->last_pcm.empty()) {
-                    recovered_frames.push_back(
-                        make_fade_out_frame(dec->last_pcm, frame.frame_samples, frame.channels, frame.sample_rate));
                 }
+                if (should_flush) {
+                    while (!dec->reorder_buf.empty()) {
+                        PendingAudioFrame nxt = std::move(dec->reorder_buf.begin()->second);
+                        dec->reorder_buf.erase(dec->reorder_buf.begin());
+                        decode_ordered_frame_unlocked(*dec, nxt.frame, out_chunks, fec_used);
+                    }
+                }
+            } else {
+                while (!dec->reorder_buf.empty()) {
+                    PendingAudioFrame nxt = std::move(dec->reorder_buf.begin()->second);
+                    dec->reorder_buf.erase(dec->reorder_buf.begin());
+                    decode_ordered_frame_unlocked(*dec, nxt.frame, out_chunks, fec_used);
+                }
+                decode_ordered_frame_unlocked(*dec, frame, out_chunks, fec_used);
             }
         }
-
-        dec->last_seq = frame.seq;
-        dec->has_seq = true;
-        dec->last_pcm = pcm;
     }
 
     if (fec_used && on_fec_) {
         on_fec_(from_peer);
     }
 
-    if (frame.stream_id == 1 && route_mic_to_cable) {
-        for (const auto& rf : recovered_frames) {
-            mic_playback_.push_peer_pcm(from_peer, 1, rf.data(), rf.size() / kAudioChannels, frame.sample_rate);
+    if (out_chunks.empty()) return;
+
+    AudioPlayback& target_pb = (stream_id == 1 && route_mic_to_cable) ? mic_playback_ : main_playback_;
+    for (const auto& c : out_chunks) {
+        if (!c.pcm.empty()) {
+            target_pb.push_peer_pcm(from_peer, stream_id, c.pcm.data(), c.pcm.size() / kAudioChannels, frame.sample_rate);
         }
-        mic_playback_.push_peer_pcm(from_peer, 1, pcm.data(), pcm.size() / kAudioChannels, frame.sample_rate);
-    } else {
-        for (const auto& rf : recovered_frames) {
-            main_playback_.push_peer_pcm(from_peer, frame.stream_id, rf.data(), rf.size() / kAudioChannels, frame.sample_rate);
+        if (c.dtx_end) {
+            target_pb.notify_peer_dtx_pause(from_peer, stream_id);
         }
-        main_playback_.push_peer_pcm(from_peer, frame.stream_id, pcm.data(), pcm.size() / kAudioChannels, frame.sample_rate);
     }
 }
 

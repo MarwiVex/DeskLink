@@ -210,8 +210,28 @@ void InputInjector::worker_loop() {
             if (!running_ || release_gen_.load(std::memory_order_acquire) != batch_gen) {
                 break;
             }
-            apply_command(local_q.front());
+            InjectCommand cmd = std::move(local_q.front());
             local_q.pop();
+
+            // Coalesce back-to-back mouse move packets queued during a burst without reordering
+            // across clicks, wheel, or key events.
+            if (std::holds_alternative<MouseMoveAbsMsg>(cmd)) {
+                while (!local_q.empty() && std::holds_alternative<MouseMoveAbsMsg>(local_q.front())) {
+                    cmd = std::move(local_q.front());
+                    local_q.pop();
+                }
+            } else if (auto* rel = std::get_if<MouseMoveRelMsg>(&cmd)) {
+                while (!local_q.empty() && std::holds_alternative<MouseMoveRelMsg>(local_q.front())) {
+                    const auto& nxt = std::get<MouseMoveRelMsg>(local_q.front());
+                    rel->dx += nxt.dx;
+                    rel->dy += nxt.dy;
+                    rel->seq = nxt.seq;
+                    rel->timestamp_us = nxt.timestamp_us;
+                    local_q.pop();
+                }
+            }
+
+            apply_command(cmd);
         }
     }
 }

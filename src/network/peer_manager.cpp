@@ -134,6 +134,7 @@ struct PeerManager::PeerSession {
     sockaddr_storage udp_addr{};
     int udp_addr_len = 0;
     bool has_udp_addr = false;
+    uint32_t qwave_flow_id = 0;
 
     PeerTelemetry telemetry;
     uint64_t last_connect_attempt_us = 0;
@@ -156,6 +157,7 @@ bool PeerManager::bind_sockets() {
     }
 
     udp_sock_ = create_dualstack_udp_socket(cfg.realtime_port, cfg.dscp_qos, cfg.ipv6_enabled);
+    dscp_qos_.store(cfg.dscp_qos, std::memory_order_relaxed);
     tcp_ctrl_listen_ = create_dualstack_tcp_listener(cfg.realtime_port, cfg.ipv6_enabled);
     tcp_bulk_listen_ = create_dualstack_tcp_listener(cfg.bulk_port, cfg.ipv6_enabled);
 
@@ -308,6 +310,11 @@ void PeerManager::stop() {
             sess->bulk_sock = ~uintptr_t(0);
         }
         close_socket_handle(bs);
+
+        {
+            std::lock_guard<std::mutex> ul(sess->udp_addr_mutex);
+            sess->qwave_flow_id = 0;
+        }
     }
 
     if (ctrl_accept_thread_.joinable()) ctrl_accept_thread_.join();
@@ -322,6 +329,15 @@ void PeerManager::stop() {
 
 void PeerManager::reset_network() {
     if (!running_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> reset_lock(reset_mutex_);
+    if (!running_.load(std::memory_order_acquire)) return;
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    if (last_reset_ms_ != 0 && (now_ms - last_reset_ms_) < 1500) {
+        return;
+    }
+    last_reset_ms_ = now_ms;
     log_info("PeerManager: resetting network sockets & reconnect backoff after power/IP change");
 
     std::vector<std::shared_ptr<PeerSession>> all_sessions;
@@ -354,6 +370,11 @@ void PeerManager::reset_network() {
             sess->bulk_sock = ~uintptr_t(0);
         }
         close_socket_handle(bs);
+
+        {
+            std::lock_guard<std::mutex> ul(sess->udp_addr_mutex);
+            sess->qwave_flow_id = 0;
+        }
     }
 
     discovery_.stop();
@@ -372,6 +393,7 @@ void PeerManager::reset_network() {
             cfg = settings_;
         }
         udp_sock_ = create_dualstack_udp_socket(cfg.realtime_port, cfg.dscp_qos, cfg.ipv6_enabled);
+    dscp_qos_.store(cfg.dscp_qos, std::memory_order_relaxed);
     }
 
     start_discovery_and_mdns();
@@ -414,6 +436,7 @@ void PeerManager::update_local_monitors(const std::vector<MonitorRect>& monitors
 void PeerManager::update_settings(const NetworkSettings& settings) {
     std::lock_guard<std::mutex> lock(config_mutex_);
     settings_ = settings;
+    dscp_qos_.store(settings.dscp_qos, std::memory_order_relaxed);
 }
 
 void PeerManager::set_bulk_bandwidth_limit_mbps(uint32_t mbps) {
@@ -812,6 +835,7 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
     sess->ctrl_tx_seq = 1;
     sess->udp_tx_seq = 1;
     sess->bulk_tx_seq = 1;
+    sess->telemetry.reset_streams();
 
     uintptr_t old_ctrl_sock = ~uintptr_t(0);
     {
@@ -842,11 +866,29 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
         manual_backoff_[bkey] = {0, 1};
     }
 
+    bool dscp_qos = true;
+    {
+        std::lock_guard<std::mutex> cl(config_mutex_);
+        dscp_qos = settings_.dscp_qos;
+    }
+    SOCKET udp_sock_copy = INVALID_SOCKET;
+    {
+        std::lock_guard<std::mutex> lock(sock_lifecycle_mutex_);
+        if (udp_sock_ != ~uintptr_t(0)) {
+            udp_sock_copy = static_cast<SOCKET>(udp_sock_);
+        }
+    }
     {
         std::lock_guard<std::mutex> ul(sess->udp_addr_mutex);
         if (resolve_endpoint(remote_ip, remote_hello.realtime_port, cfg_copy.ipv6_enabled,
                              sess->udp_addr, sess->udp_addr_len)) {
             sess->has_udp_addr = true;
+            sess->qwave_flow_id = 0;
+            if (dscp_qos && udp_sock_copy != INVALID_SOCKET) {
+                try_apply_qwave_udp_flow(static_cast<uintptr_t>(udp_sock_copy),
+                                         reinterpret_cast<const sockaddr*>(&sess->udp_addr),
+                                         sess->udp_addr_len, sess->qwave_flow_id);
+            }
         }
     }
 
@@ -1091,8 +1133,10 @@ void PeerManager::reader_bulk_loop(std::shared_ptr<PeerSession> sess, uintptr_t 
 }
 
 void PeerManager::udp_recv_loop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     uint8_t buf[65536];
     std::vector<uint8_t> plain;
+    plain.reserve(4096);
 
     while (running_.load(std::memory_order_acquire)) {
         SOCKET s = INVALID_SOCKET;
@@ -1130,6 +1174,11 @@ void PeerManager::udp_recv_loop() {
             sess->udp_addr = from;
             sess->udp_addr_len = flen;
             sess->has_udp_addr = true;
+            if (sess->qwave_flow_id == 0 && dscp_qos_.load(std::memory_order_relaxed)) {
+                try_apply_qwave_udp_flow(static_cast<uintptr_t>(s),
+                                         reinterpret_cast<const sockaddr*>(&sess->udp_addr),
+                                         sess->udp_addr_len, sess->qwave_flow_id);
+            }
         }
 
         bool ok = false;
@@ -1164,27 +1213,26 @@ void PeerManager::udp_recv_loop() {
             continue;
         }
 
-        if (mt == MsgType::MouseMoveAbs) {
-            MouseMoveAbsMsg m;
-            if (deserialize(plain.data(), plain.size(), m)) {
-                sess->telemetry.record_udp_arrival(
-                    UdpStreamKind::Mouse, m.seq, m.timestamp_us, now_us, static_cast<size_t>(n));
-            }
-        } else if (mt == MsgType::MouseMoveRel) {
-            MouseMoveRelMsg m;
-            if (deserialize(plain.data(), plain.size(), m)) {
-                sess->telemetry.record_udp_arrival(
-                    UdpStreamKind::Mouse, m.seq, m.timestamp_us, now_us, static_cast<size_t>(n));
-            }
-        } else if (mt == MsgType::AudioFrame) {
-            AudioFrameMsg a;
-            if (deserialize(plain.data(), plain.size(), a)) {
-                const UdpStreamKind kind = (a.stream_id == 1)
-                    ? UdpStreamKind::AudioMic
-                    : UdpStreamKind::AudioSys;
-                sess->telemetry.record_udp_arrival(
-                    kind, a.seq, a.timestamp_us, now_us, static_cast<size_t>(n));
-            }
+        if (mt == MsgType::MouseMoveAbs && plain.size() == 31) {
+            uint32_t mseq = 0;
+            uint64_t mts = 0;
+            std::memcpy(&mseq, plain.data() + 2, 4);
+            std::memcpy(&mts, plain.data() + 23, 8);
+            sess->telemetry.record_udp_arrival(UdpStreamKind::Mouse, mseq, mts, now_us, static_cast<size_t>(n));
+        } else if (mt == MsgType::MouseMoveRel && plain.size() == 22) {
+            uint32_t mseq = 0;
+            uint64_t mts = 0;
+            std::memcpy(&mseq, plain.data() + 2, 4);
+            std::memcpy(&mts, plain.data() + 14, 8);
+            sess->telemetry.record_udp_arrival(UdpStreamKind::Mouse, mseq, mts, now_us, static_cast<size_t>(n));
+        } else if (mt == MsgType::AudioFrame && plain.size() >= 27) {
+            const uint8_t sid = plain[2] & kAudioStreamIdMask;
+            uint32_t aseq = 0;
+            uint64_t ats = 0;
+            std::memcpy(&aseq, plain.data() + 4, 4);
+            std::memcpy(&ats, plain.data() + 15, 8);
+            const UdpStreamKind kind = (sid == 1) ? UdpStreamKind::AudioMic : UdpStreamKind::AudioSys;
+            sess->telemetry.record_udp_arrival(kind, aseq, ats, now_us, static_cast<size_t>(n));
         } else {
             sess->telemetry.record_rx_bytes(static_cast<size_t>(n));
         }
@@ -1341,12 +1389,13 @@ bool PeerManager::send_realtime(const PeerId& peer_id, const std::vector<uint8_t
     uint8_t aad[8]{};
     std::memcpy(aad, &local_tag_, 8);
 
-    std::vector<uint8_t> enc;
+    thread_local std::vector<uint8_t> enc;
     if (!sess->realtime_cipher.encrypt(seq, aad, 8, frame.data(), frame.size(), enc)) {
         return false;
     }
 
-    std::vector<uint8_t> pkt(8 + enc.size());
+    thread_local std::vector<uint8_t> pkt;
+    pkt.resize(8 + enc.size());
     std::memcpy(pkt.data(), aad, 8);
     std::memcpy(pkt.data() + 8, enc.data(), enc.size());
 
@@ -1484,6 +1533,20 @@ void PeerManager::update_audio_metrics(const PeerId& peer_id, double jitter_dept
     if (it != sessions_.end()) {
         it->second->telemetry.set_audio_metrics(jitter_depth_ms, e2e_latency_ms);
     }
+}
+
+bool PeerManager::get_peer_telemetry(const PeerId& peer_id, double& out_rtt_ms, double& out_loss_pct) const {
+    std::shared_ptr<PeerSession> sess;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        auto it = sessions_.find(peer_id);
+        if (it == sessions_.end()) return false;
+        sess = it->second;
+    }
+    const auto snap = sess->telemetry.snapshot();
+    out_rtt_ms = snap.rtt_ms;
+    out_loss_pct = snap.packet_loss_pct;
+    return true;
 }
 
 std::vector<PeerRuntimeInfo> PeerManager::peers() const {

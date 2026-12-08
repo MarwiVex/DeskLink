@@ -497,7 +497,7 @@ LRESULT CALLBACK InputHook::raw_wnd_proc(void* hwnd_ptr, unsigned int msg, uintp
     HWND hwnd = static_cast<HWND>(hwnd_ptr);
     auto* self = instance_;
 
-    if (msg == WM_INPUT && self && self->remote_capture_.load(std::memory_order_acquire)) {
+    if (msg == WM_INPUT && self) {
         if (self->reset_raw_tracking_.exchange(false, std::memory_order_acq_rel)) {
             self->hid_dx_ = 0.0f;
             self->hid_dy_ = 0.0f;
@@ -553,7 +553,8 @@ LRESULT CALLBACK InputHook::raw_wnd_proc(void* hwnd_ptr, unsigned int msg, uintp
                     }
                 } else if (raw->header.dwType == RIM_TYPEHID &&
                            raw->header.hDevice != nullptr &&
-                           self->settings_.touchpad_gestures_enabled) {
+                           self->settings_.touchpad_gestures_enabled &&
+                           self->remote_capture_.load(std::memory_order_acquire)) {
                     const auto& hid = raw->data.hid;
                     const size_t min_hdr = offsetof(RAWINPUT, data) + offsetof(RAWHID, bRawData);
                     if (sz >= min_hdr &&
@@ -727,7 +728,6 @@ void InputHook::dispatch_thread_proc() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     bool has_last_ll = false;
-    int32_t last_x = 0, last_y = 0;
 
     int32_t pending_dx = 0, pending_dy = 0;
     int32_t pending_raw_dx = 0, pending_raw_dy = 0;
@@ -735,20 +735,23 @@ void InputHook::dispatch_thread_proc() {
     bool has_pending_move = false;
     bool has_pending_raw = false;
     uint64_t coalesce_start_us = 0;
+    uint64_t last_flush_us = 0;
 
     auto flush_moves = [&]() {
+        const uint64_t now = qpc_now_us();
         if (has_pending_move && callbacks_.on_mouse_move) {
-            callbacks_.on_mouse_move(latest_x, latest_y, pending_dx, pending_dy, qpc_now_us());
+            callbacks_.on_mouse_move(latest_x, latest_y, pending_dx, pending_dy, now);
             pending_dx = 0;
             pending_dy = 0;
             has_pending_move = false;
         }
         if (has_pending_raw && callbacks_.on_mouse_raw_delta) {
-            callbacks_.on_mouse_raw_delta(pending_raw_dx, pending_raw_dy, qpc_now_us());
+            callbacks_.on_mouse_raw_delta(pending_raw_dx, pending_raw_dy, now);
             pending_raw_dx = 0;
             pending_raw_dy = 0;
             has_pending_raw = false;
         }
+        last_flush_us = now;
     };
 
     while (running_) {
@@ -777,36 +780,37 @@ void InputHook::dispatch_thread_proc() {
                 if (remote_capture_.load(std::memory_order_acquire)) {
                     break;
                 }
-                if (!has_last_ll) {
-                    last_x = ev.x;
-                    last_y = ev.y;
-                    has_last_ll = true;
-                }
-                const int32_t dx = ev.x - last_x;
-                const int32_t dy = ev.y - last_y;
-                last_x = ev.x;
-                last_y = ev.y;
                 latest_x = ev.x;
                 latest_y = ev.y;
-                pending_dx += dx;
-                pending_dy += dy;
-                if (!has_pending_move) {
-                    has_pending_move = true;
-                    coalesce_start_us = ev.timestamp_us;
-                }
-                if (coalesce_us == 0) {
-                    flush_moves();
-                }
+                has_last_ll = true;
                 break;
             }
             case CapturedEventKind::MouseRawDelta: {
-                pending_raw_dx += ev.dx;
-                pending_raw_dy += ev.dy;
-                if (!has_pending_raw) {
-                    has_pending_raw = true;
-                    coalesce_start_us = ev.timestamp_us;
+                const uint64_t now_us = ev.timestamp_us;
+                if (remote_capture_.load(std::memory_order_acquire)) {
+                    pending_raw_dx += ev.dx;
+                    pending_raw_dy += ev.dy;
+                    if (!has_pending_raw) {
+                        has_pending_raw = true;
+                        coalesce_start_us = now_us;
+                    }
+                } else {
+                    if (!has_last_ll) {
+                        POINT pt{};
+                        if (GetCursorPos(&pt)) {
+                            latest_x = pt.x;
+                            latest_y = pt.y;
+                            has_last_ll = true;
+                        }
+                    }
+                    pending_dx += ev.dx;
+                    pending_dy += ev.dy;
+                    if (!has_pending_move) {
+                        has_pending_move = true;
+                        coalesce_start_us = now_us;
+                    }
                 }
-                if (coalesce_us == 0) {
+                if (coalesce_us == 0 || (now_us >= last_flush_us && (now_us - last_flush_us) >= coalesce_us)) {
                     flush_moves();
                 }
                 break;

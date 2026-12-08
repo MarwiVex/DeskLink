@@ -26,6 +26,7 @@ public:
     void record_rx_bytes(size_t bytes);
     void record_fec_recovery();
     void set_audio_metrics(double jitter_depth_ms, double e2e_latency_ms);
+    void reset_streams();
 
     void tick(uint64_t now_us);
 
@@ -49,6 +50,9 @@ private:
 
     uint64_t expected_packets_ = 0;
     uint64_t lost_packets_ = 0;
+    uint64_t window_expected_ = 0;
+    uint64_t window_lost_ = 0;
+    uint64_t last_loss_window_us_ = 0;
 
     uint64_t tx_bytes_accum_ = 0;
     uint64_t rx_bytes_accum_ = 0;

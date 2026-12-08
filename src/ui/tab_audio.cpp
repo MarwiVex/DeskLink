@@ -83,6 +83,27 @@ void UiWindow::render_tab_audio() {
     ImGui::SetNextItemWidth(300.0f);
     if (ImGui::Combo(tr_id("audio.default_codec", "audio_default_codec").c_str(), &codec_idx, codecs, 3)) {
         cfg.audio.default_codec = static_cast<AudioCodecType>(codec_idx);
+        for (auto& [pid, rc] : cfg.audio.peer_routes) {
+            (void)pid;
+            rc.codec = cfg.audio.default_codec;
+        }
+        changed = true;
+    }
+
+    ImGui::SameLine();
+    const char* bitrate_labels[] = {"64 kbps", "128 kbps", "192 kbps", "256 kbps", "320 kbps"};
+    const uint32_t bitrate_vals[] = {64, 128, 192, 256, 320};
+    int br_idx = 3; // 256 kbps default
+    for (int i = 0; i < 5; ++i) {
+        if (bitrate_vals[i] == cfg.audio.opus_bitrate_kbps) br_idx = i;
+    }
+    ImGui::SetNextItemWidth(115.0f);
+    if (ImGui::Combo(tr_id("audio.opus_bitrate", "audio_opus_bitrate").c_str(), &br_idx, bitrate_labels, 5)) {
+        cfg.audio.opus_bitrate_kbps = bitrate_vals[br_idx];
+        for (auto& [pid, rc] : cfg.audio.peer_routes) {
+            (void)pid;
+            rc.opus_bitrate_kbps = cfg.audio.opus_bitrate_kbps;
+        }
         changed = true;
     }
 

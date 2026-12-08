@@ -53,23 +53,38 @@ public:
                        size_t frames_per_ch, uint32_t stream_sample_rate = 48000);
     void push_peer_pcm(const PeerId& peer_id, uint8_t stream_id, const float* interleaved_stereo,
                        size_t frames_per_ch, uint32_t stream_sample_rate = 48000);
+    void notify_peer_dtx_pause(const PeerId& peer_id, uint8_t stream_id);
     void remove_peer(const PeerId& peer_id);
 
     PeerAudioPlaybackStats get_peer_stats(const PeerId& peer_id) const;
     double wasapi_period_ms() const { return wasapi_period_ms_.load(std::memory_order_relaxed); }
 
+    static float soft_clip(float x) noexcept;
+
 private:
     using ChannelKey = std::pair<PeerId, uint8_t>;
 
-    struct PeerChannel {
-        AudioJitterBuffer jitter;
-        StereoResampler resampler;
-        uint32_t rate = 48000;
+    struct PeerMixConfig {
         float gain = 1.0f;
         bool muted = false;
-        float vu_l = 0.0f;
-        float vu_r = 0.0f;
-        PeerChannel(uint32_t sr, uint32_t j_ms) : jitter(sr, kAudioChannels, j_ms), rate(sr) {}
+    };
+
+    struct PeerChannel {
+        AudioJitterBuffer jitter;
+        StereoDecimator2x decimator;
+        StereoResampler resampler;
+        uint32_t rate = 48000;
+        std::atomic<float> gain{1.0f};
+        std::atomic<bool> muted{false};
+        std::atomic<float> vu_l{0.0f};
+        std::atomic<float> vu_r{0.0f};
+        float smoothed_gain = 1.0f;
+        PeerChannel(uint32_t sr, uint32_t j_ms, float init_gain = 1.0f, bool init_muted = false)
+            : jitter(sr, kAudioChannels, j_ms),
+              rate(sr),
+              gain(init_gain),
+              muted(init_muted),
+              smoothed_gain(init_muted ? 0.0f : init_gain) {}
     };
 
     void playback_thread_proc();
@@ -88,6 +103,7 @@ private:
     PeerId focused_peer_;
 
     mutable std::mutex channels_mutex_;
+    std::map<PeerId, PeerMixConfig> peer_mix_;
     std::map<ChannelKey, std::shared_ptr<PeerChannel>> channels_;
 
     std::atomic<bool> running_{false};

@@ -88,6 +88,7 @@ inline const std::unordered_map<std::string_view, I18nPair>& i18n_dict() {
         {"audio.codec_opus", {"Opus Ultra-Baja Latencia + FEC (Wi-Fi/Mixto)", "Opus Ultra-Low-Latency + In-Band FEC (Wi-Fi/Mixed)"}},
         {"audio.codec_pcm24", {"PCM24 Hi-Res Sin Pérdida (Ethernet)", "PCM24 Hi-Res Lossless (Ethernet)"}},
         {"audio.default_codec", {"Códec Predeterminado", "Default Codec"}},
+        {"audio.opus_bitrate", {"Bitrate Opus", "Opus Bitrate"}},
         {"audio.jitter_ms", {"Búfer Jitter (ms)", "Jitter Buffer (ms)"}},
         {"audio.frame_size", {"Tamaño de Trama", "Frame Size"}},
         {"audio.sample_rate", {"Frecuencia", "Sample Rate"}},

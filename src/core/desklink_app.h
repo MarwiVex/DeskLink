@@ -112,6 +112,8 @@ private:
     int32_t remote_cursor_y_ = 0;
     float rem_dx_ = 0.0f;
     float rem_dy_ = 0.0f;
+    std::map<PeerId, uint32_t> last_rx_mouse_seq_;
+    std::map<PeerId, uint64_t> last_audio_metrics_us_;
     std::atomic<uint32_t> mouse_seq_{1};
     std::atomic<bool> cursor_locked_{false};
     std::atomic<bool> gaming_mode_{false};

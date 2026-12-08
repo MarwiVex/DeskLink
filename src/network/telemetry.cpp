@@ -27,20 +27,34 @@ void PeerTelemetry::record_udp_arrival(UdpStreamKind kind, uint32_t seq, uint64_
         st.has_last_seq = true;
         st.last_seq = seq;
         expected_packets_ += 1;
+        window_expected_ += 1;
     } else {
         const int32_t delta = static_cast<int32_t>(seq - st.last_seq);
         if (delta > 0) {
             const uint32_t gap = static_cast<uint32_t>(delta);
             expected_packets_ += gap;
+            window_expected_ += gap;
             if (gap > 1) {
                 lost_packets_ += (gap - 1);
+                window_lost_ += (gap - 1);
                 snap_.packets_lost = lost_packets_;
             }
             st.last_seq = seq;
+        } else if (delta < -100) {
+            // Peer restarted or sequence wrapped cleanly -> resync without logging huge fake loss
+            st.last_seq = seq;
+            expected_packets_ += 1;
+            window_expected_ += 1;
         }
     }
 
-    if (expected_packets_ > 0) {
+    if (window_expected_ > 0 && window_expected_ <= 20) {
+        const double inst = std::clamp(
+            100.0 * static_cast<double>(window_lost_) / static_cast<double>(window_expected_), 0.0, 100.0);
+        if (inst > snap_.packet_loss_pct) {
+            snap_.packet_loss_pct = inst;
+        }
+    } else if (expected_packets_ > 0 && last_loss_window_us_ == 0) {
         snap_.packet_loss_pct = std::clamp(
             100.0 * static_cast<double>(lost_packets_) / static_cast<double>(expected_packets_),
             0.0, 100.0);
@@ -88,13 +102,44 @@ void PeerTelemetry::set_audio_metrics(double jitter_depth_ms, double e2e_latency
     snap_.audio_e2e_latency_ms = e2e_latency_ms;
 }
 
+void PeerTelemetry::reset_streams() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& st : streams_) {
+        st = StreamState{};
+    }
+    window_expected_ = 0;
+    window_lost_ = 0;
+    last_loss_window_us_ = 0;
+}
+
 void PeerTelemetry::tick(uint64_t now_us) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (last_tick_us_ == 0) {
         last_tick_us_ = now_us;
+        last_loss_window_us_ = now_us;
         tx_bytes_accum_ = 0;
         rx_bytes_accum_ = 0;
         return;
+    }
+    if (last_loss_window_us_ == 0) {
+        last_loss_window_us_ = now_us;
+    }
+    const double loss_dt_s = static_cast<double>(now_us - last_loss_window_us_) / 1'000'000.0;
+    if (loss_dt_s >= 1.0) {
+        if (window_expected_ > 0) {
+            const double inst_loss = std::clamp(
+                100.0 * static_cast<double>(window_lost_) / static_cast<double>(window_expected_),
+                0.0, 100.0);
+            const double alpha = (inst_loss >= snap_.packet_loss_pct) ? 0.5 : 0.25;
+            snap_.packet_loss_pct = snap_.packet_loss_pct * (1.0 - alpha) + inst_loss * alpha;
+            window_expected_ = 0;
+            window_lost_ = 0;
+        } else {
+            // Smooth decay toward 0 during idle periods
+            snap_.packet_loss_pct *= 0.6;
+            if (snap_.packet_loss_pct < 0.05) snap_.packet_loss_pct = 0.0;
+        }
+        last_loss_window_us_ = now_us;
     }
     const double dt_s = static_cast<double>(now_us - last_tick_us_) / 1'000'000.0;
     if (dt_s >= 0.25) {

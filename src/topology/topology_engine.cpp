@@ -331,6 +331,38 @@ float TopologyEngine::peer_sensitivity(const PeerId& id) const {
     return 1.0f;
 }
 
+float TopologyEngine::dpi_compensation_ratio(const PeerId& from_peer,
+                                             const PeerId& to_peer,
+                                             int32_t to_os_x,
+                                             int32_t to_os_y) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto get_primary_dpi = [](const PeerLayout* pl) -> uint32_t {
+        if (!pl || pl->monitors.empty()) return 96;
+        for (const auto& m : pl->monitors) {
+            if (m.primary && m.dpi > 0) return m.dpi;
+        }
+        return pl->monitors.front().dpi > 0 ? pl->monitors.front().dpi : 96;
+    };
+
+    const PeerLayout* from_pl = nullptr;
+    const PeerLayout* to_pl = nullptr;
+    for (const auto& pl : layouts_) {
+        if (pl.peer_id == from_peer) from_pl = &pl;
+        if (pl.peer_id == to_peer) to_pl = &pl;
+    }
+
+    const uint32_t local_dpi = get_primary_dpi(from_pl);
+    uint32_t target_dpi = get_primary_dpi(to_pl);
+    if (to_pl && !to_pl->monitors.empty()) {
+        if (const MonitorRect* m = find_monitor_at_os_unlocked(*to_pl, to_os_x, to_os_y);
+            m && m->dpi > 0) {
+            target_dpi = m->dpi;
+        }
+    }
+
+    return std::clamp(static_cast<float>(target_dpi) / static_cast<float>(local_dpi), 0.5f, 2.0f);
+}
+
 std::vector<CanvasMonitorRect> TopologyEngine::build_canvas_rects_unlocked(const PeerLayout& pl) const {
     std::vector<CanvasMonitorRect> out;
     const size_t n = pl.monitors.size();

@@ -185,6 +185,10 @@ int main() {
 
         auto cross_live = dedup_topo.evaluate_crossing("laptop_1", 0, 500, -10, 0, 200000, cset, false);
         CHECK(cross_live.crossed && cross_live.target_peer == "new_desktop_id");
+
+        // 11. Mixed-DPI compensation ratio (DESKTOP 100%=96 DPI <-> CHELI 150%=144 DPI)
+        CHECK(std::abs(dedup_topo.dpi_compensation_ratio("new_desktop_id", "laptop_1", 100, 100) - 1.5f) < 0.01f);
+        CHECK(std::abs(dedup_topo.dpi_compensation_ratio("laptop_1", "new_desktop_id", 100, 100) - (96.0f / 144.0f)) < 0.01f);
     }
 
     std::cout << "test_topology PASSED\n";

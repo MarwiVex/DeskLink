@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -18,6 +19,7 @@ public:
 
     void set_target_ms(uint32_t target_ms);
     void reset();
+    void notify_dtx_pause();
 
     void push_frame(const float* interleaved_samples, size_t frames_per_channel);
     size_t pop_frames(float* out_interleaved, size_t requested_frames);
@@ -28,6 +30,8 @@ public:
     bool is_started() const;
 
 private:
+    void sync_telemetry_unlocked();
+
     mutable std::mutex mutex_;
     uint32_t sample_rate_ = 48000;
     uint8_t channels_ = 2;
@@ -44,9 +48,18 @@ private:
 
     std::array<float, 8> last_frame_{};
     size_t fade_out_pos_ = 0;
+    size_t fade_in_pos_ = 0;
+    bool need_fade_in_ = true;
+    bool dtx_draining_ = false;
     size_t empty_stall_frames_ = 0;
     bool started_ = false;
     uint64_t underrun_count_ = 0;
+
+    // Lock-free snapshots for telemetry/UI reads without blocking Pro Audio threads
+    std::atomic<size_t> atomic_size_frames_{0};
+    std::atomic<double> atomic_target_total_frames_{480.0};
+    std::atomic<uint64_t> atomic_underruns_{0};
+    std::atomic<bool> atomic_started_{false};
 };
 
 } // namespace desklink

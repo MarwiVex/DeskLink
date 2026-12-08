@@ -62,6 +62,7 @@ public:
 
     void record_fec_recovery(const PeerId& peer_id);
     void update_audio_metrics(const PeerId& peer_id, double jitter_depth_ms, double e2e_latency_ms);
+    bool get_peer_telemetry(const PeerId& peer_id, double& out_rtt_ms, double& out_loss_pct) const;
 
     std::vector<PeerRuntimeInfo> peers() const;
     std::vector<float> peer_rtt_history(const PeerId& id) const;
@@ -113,8 +114,11 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<int> active_workers_{0};
     std::atomic<uint32_t> bulk_limit_mbps_{0};
+    std::atomic<bool> dscp_qos_{true};
 
     std::mutex sock_lifecycle_mutex_;
+    std::mutex reset_mutex_;
+    uint64_t last_reset_ms_ = 0;
     uintptr_t udp_sock_ = ~uintptr_t(0);
     uintptr_t tcp_ctrl_listen_ = ~uintptr_t(0);
     uintptr_t tcp_bulk_listen_ = ~uintptr_t(0);
