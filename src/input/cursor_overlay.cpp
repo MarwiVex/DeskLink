@@ -9,6 +9,7 @@
 #include <shellscalingapi.h>
 
 #include "input/cursor_overlay.h"
+#include "common/types.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,23 @@ constexpr UINT WM_CAPTURE_BEGIN = WM_APP + 43;
 constexpr UINT WM_CAPTURE_END = WM_APP + 44;
 constexpr UINT WM_PARK_CORNER = WM_APP + 45;
 constexpr int kBaseHaloSize = 96;
+
+void move_cursor_injected(int32_t target_x, int32_t target_y) {
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    const int px = std::clamp(target_x, vx, vx + vw - 1);
+    const int py = std::clamp(target_y, vy, vy + vh - 1);
+
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dx = static_cast<LONG>(std::llround((static_cast<double>(px - vx) * 65535.0) / std::max(1, vw - 1)));
+    in.mi.dy = static_cast<LONG>(std::llround((static_cast<double>(py - vy) * 65535.0) / std::max(1, vh - 1)));
+    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    in.mi.dwExtraInfo = kInjectedInputTag;
+    SendInput(1, &in, sizeof(INPUT));
+}
 
 int get_halo_size_for_point(int32_t x, int32_t y) {
     POINT pt{x, y};
@@ -136,7 +154,7 @@ LRESULT CALLBACK CursorOverlay::capture_wnd_proc(void* hwnd_ptr, unsigned int ms
         SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, 1, 1, SWP_SHOWWINDOW | SWP_NOACTIVATE);
         SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA); // 1/255 alpha so Windows honors WM_SETCURSOR cleanly
         RECT rc{cx, cy, cx + 1, cy + 1};
-        SetCursorPos(cx, cy);
+        move_cursor_injected(cx, cy);
         ClipCursor(&rc);
         SetCursor(nullptr);
         return 0;
@@ -148,7 +166,8 @@ LRESULT CALLBACK CursorOverlay::capture_wnd_proc(void* hwnd_ptr, unsigned int ms
         if (wparam != 0 && self) {
             const int rx = self->restore_x_.load(std::memory_order_acquire);
             const int ry = self->restore_y_.load(std::memory_order_acquire);
-            SetCursorPos(rx, ry);
+            // Use SendInput with kInjectedInputTag so ll_mouse_proc never swallows or re-triggers crossing
+            move_cursor_injected(rx, ry);
         }
         return 0;
     }
@@ -157,7 +176,7 @@ LRESULT CALLBACK CursorOverlay::capture_wnd_proc(void* hwnd_ptr, unsigned int ms
         const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        SetCursorPos(vx, vy + vh - 1);
+        move_cursor_injected(vx, vy + vh - 1);
         return 0;
     }
 

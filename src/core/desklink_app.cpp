@@ -829,8 +829,16 @@ void DeskLinkApp::on_control_msg(const PeerId& from, MsgType type, const std::ve
             if (!m.layouts.empty()) {
                 const auto known_peers = peers_.peers();
                 std::vector<PeerLayout> filtered;
+                bool has_local_pos = false;
+                float local_cx = 0.0f;
+                float local_cy = 0.0f;
                 for (const auto& lay : m.layouts) {
-                    if (lay.peer_id == local_id) continue;
+                    if (lay.peer_id == local_id) {
+                        local_cx = lay.canvas_x;
+                        local_cy = lay.canvas_y;
+                        has_local_pos = true;
+                        continue;
+                    }
                     bool known = false;
                     for (const auto& p : known_peers) {
                         if (p.id == lay.peer_id && p.state == PeerConnectionState::Connected) {
@@ -844,6 +852,9 @@ void DeskLinkApp::on_control_msg(const PeerId& from, MsgType type, const std::ve
                     topology_.load_layouts(filtered);
                 } else {
                     topology_.upsert_peer(from, "", m.monitors);
+                }
+                if (has_local_pos) {
+                    topology_.set_peer_position(local_id, local_cx, local_cy);
                 }
                 refresh_edge_strips();
                 save_config();
@@ -874,8 +885,10 @@ void DeskLinkApp::on_peer_state(const PeerId& peer_id, const PeerRuntimeInfo& in
 
         AudioSettings updated_audio;
         bool added_route = false;
+        std::string local_id;
         {
             std::lock_guard<std::mutex> lock(cfg_mutex_);
+            local_id = config_.network.local_peer_id;
             if (config_.audio.peer_routes.find(peer_id) == config_.audio.peer_routes.end()) {
                 AudioRouteConfig rc;
                 rc.receive_from_peer = config_.audio.hub_mode;
@@ -890,6 +903,9 @@ void DeskLinkApp::on_peer_state(const PeerId& peer_id, const PeerRuntimeInfo& in
         }
         if (added_route) {
             audio_.apply_settings(updated_audio);
+        }
+        if (!local_id.empty() && local_id < peer_id) {
+            broadcast_topology();
         }
     } else if (info.state == PeerConnectionState::Disconnected) {
         sync_topology_connected_peers();

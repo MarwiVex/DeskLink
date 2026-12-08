@@ -527,11 +527,28 @@ void PeerManager::on_discovered_peer(const DiscoveredPeer& dp) {
 
     if (need_connect) {
         spawn_worker([this, sess, ip = dp.ip, port = dp.realtime_port]() {
-            connect_manual_peer(ip, port);
-            std::lock_guard<std::mutex> lock(sessions_mutex_);
-            if (sess->info.state == PeerConnectionState::Handshaking) {
-                sess->info.state = PeerConnectionState::Disconnected;
+            const uintptr_t s = connect_tcp_endpoint(ip, port);
+            if (s == ~uintptr_t(0)) {
+                std::lock_guard<std::mutex> lock(sessions_mutex_);
+                if (sess->info.state == PeerConnectionState::Handshaking) {
+                    sess->info.state = PeerConnectionState::Disconnected;
+                }
+                return;
             }
+            if (!running_.load(std::memory_order_acquire)) {
+                close_socket_handle(s);
+                return;
+            }
+            std::string canonical_ip = ip;
+            sockaddr_storage peer_ss{};
+            int peer_len = sizeof(peer_ss);
+            if (getpeername(static_cast<SOCKET>(s), reinterpret_cast<sockaddr*>(&peer_ss), &peer_len) == 0) {
+                std::string resolved = sockaddr_to_ip(reinterpret_cast<const sockaddr*>(&peer_ss));
+                if (!resolved.empty()) {
+                    canonical_ip = std::move(resolved);
+                }
+            }
+            handle_control_connection(s, canonical_ip, true, port);
         });
     }
 }
@@ -871,6 +888,7 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
         sess->info.trusted_by_tofu = true;
         sess->info.identity_fingerprint = CryptoEngine::format_fingerprint(remote_hello.identity_public_blob);
         sess->info.state = PeerConnectionState::Connected;
+        sess->first_discovered_us = 0;
         sess->last_seen_us.store(qpc_now_us(), std::memory_order_relaxed);
 
         // Reset backoff for this peer IP
