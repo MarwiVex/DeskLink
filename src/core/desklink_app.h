@@ -112,6 +112,9 @@ private:
     int32_t remote_cursor_y_ = 0;
     float rem_dx_ = 0.0f;
     float rem_dy_ = 0.0f;
+    bool has_pre_capture_ = false;
+    int32_t pre_capture_x_ = 0;
+    int32_t pre_capture_y_ = 0;
     std::map<PeerId, uint32_t> last_rx_mouse_seq_;
     std::map<PeerId, uint64_t> last_audio_metrics_us_;
     std::atomic<uint32_t> mouse_seq_{1};

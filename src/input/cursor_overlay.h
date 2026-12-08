@@ -33,6 +33,9 @@ private:
     std::atomic<bool> ready_ok_{false};
     std::atomic<int32_t> restore_x_{0};
     std::atomic<int32_t> restore_y_{0};
+    std::atomic<int32_t> park_x_{0};
+    std::atomic<int32_t> park_y_{0};
+    std::atomic<int> verify_ticks_{0};
     unsigned long thread_id_ = 0;
     void* halo_hwnd_ = nullptr;
     void* capture_hwnd_ = nullptr;

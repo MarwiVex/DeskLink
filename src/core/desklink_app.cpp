@@ -1,4 +1,13 @@
 #include "core/desklink_app.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include "common/logger.h"
 #include "common/win_utils.h"
 #include "protocol/serializer.h"
@@ -363,6 +372,15 @@ void DeskLinkApp::switch_focus_to_peer(const PeerId& peer_id,
     {
         std::lock_guard<std::mutex> fl(focus_mutex_);
         prev_peer = active_peer_;
+        if (prev_peer.empty() || prev_peer == local_id) {
+            // Remember where the real cursor was so ANY later return to local lands there
+            POINT pt{};
+            if (GetCursorPos(&pt)) {
+                pre_capture_x_ = pt.x;
+                pre_capture_y_ = pt.y;
+                has_pre_capture_ = true;
+            }
+        }
         active_peer_ = peer_id;
         if (!has_entry_coords) {
             if (auto lay = topology_.get_peer_layout(peer_id); lay && !lay->monitors.empty()) {
@@ -425,6 +443,14 @@ void DeskLinkApp::return_focus_local(int32_t restore_x, int32_t restore_y, bool 
         active_peer_ = local_id;
         rem_dx_ = 0.0f;
         rem_dy_ = 0.0f;
+        // No explicit landing point (disconnect, hotkey, suspend...): go back to where the cursor was
+        // before the capture instead of leaving it parked at the primary monitor center.
+        if (!restore_pos && has_pre_capture_ && !prev_peer.empty() && prev_peer != local_id) {
+            restore_x = pre_capture_x_;
+            restore_y = pre_capture_y_;
+            restore_pos = true;
+        }
+        has_pre_capture_ = false;
     }
 
     if (restore_pos) {

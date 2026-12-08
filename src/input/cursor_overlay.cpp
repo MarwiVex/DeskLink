@@ -9,10 +9,12 @@
 #include <shellscalingapi.h>
 
 #include "input/cursor_overlay.h"
+#include "common/logger.h"
 #include "common/types.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 
 namespace desklink {
@@ -24,6 +26,7 @@ constexpr UINT WM_SHOW_HALO = WM_APP + 42;
 constexpr UINT WM_CAPTURE_BEGIN = WM_APP + 43;
 constexpr UINT WM_CAPTURE_END = WM_APP + 44;
 constexpr UINT WM_PARK_CORNER = WM_APP + 45;
+constexpr UINT_PTR kVerifyTimerId = 77;
 constexpr int kBaseHaloSize = 96;
 
 void move_cursor_injected(int32_t target_x, int32_t target_y) {
@@ -149,8 +152,16 @@ LRESULT CALLBACK CursorOverlay::capture_wnd_proc(void* hwnd_ptr, unsigned int ms
     }
 
     if (msg == WM_CAPTURE_BEGIN) {
+        // END is delivered with SendMessage (overtakes queued posts). A stale BEGIN that arrives after
+        // the capture was already ended must NOT re-park/clip the cursor at the primary monitor center.
+        if (!self || !self->capture_active_.load(std::memory_order_acquire)) {
+            return 0;
+        }
         const int cx = GetSystemMetrics(SM_CXSCREEN) / 2;
         const int cy = GetSystemMetrics(SM_CYSCREEN) / 2;
+        self->park_x_.store(cx, std::memory_order_release);
+        self->park_y_.store(cy, std::memory_order_release);
+        KillTimer(hwnd, kVerifyTimerId);
         SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, 1, 1, SWP_SHOWWINDOW | SWP_NOACTIVATE);
         SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA); // 1/255 alpha so Windows honors WM_SETCURSOR cleanly
         RECT rc{cx, cy, cx + 1, cy + 1};
@@ -168,6 +179,32 @@ LRESULT CALLBACK CursorOverlay::capture_wnd_proc(void* hwnd_ptr, unsigned int ms
             const int ry = self->restore_y_.load(std::memory_order_acquire);
             // Use SendInput with kInjectedInputTag so ll_mouse_proc never swallows or re-triggers crossing
             move_cursor_injected(rx, ry);
+            // Safety net: if the cursor is still sitting at the park position shortly after, re-apply it.
+            self->verify_ticks_.store(5, std::memory_order_release);
+            SetTimer(hwnd, kVerifyTimerId, 30, nullptr);
+        }
+        return 0;
+    }
+
+    if (msg == WM_TIMER && wparam == kVerifyTimerId) {
+        if (!self || self->capture_active_.load(std::memory_order_acquire) ||
+            self->verify_ticks_.fetch_sub(1, std::memory_order_acq_rel) <= 1) {
+            KillTimer(hwnd, kVerifyTimerId);
+            return 0;
+        }
+        POINT pt{};
+        if (GetCursorPos(&pt)) {
+            const int px = self->park_x_.load(std::memory_order_acquire);
+            const int py = self->park_y_.load(std::memory_order_acquire);
+            if (std::abs(pt.x - px) <= 2 && std::abs(pt.y - py) <= 2) {
+                const int rx = self->restore_x_.load(std::memory_order_acquire);
+                const int ry = self->restore_y_.load(std::memory_order_acquire);
+                if (std::abs(rx - px) > 8 || std::abs(ry - py) > 8) {
+                    log_warn("CursorOverlay: cursor stuck at park center after restore; re-applying position");
+                    SetCursorPos(rx, ry);
+                    move_cursor_injected(rx, ry);
+                }
+            }
         }
         return 0;
     }

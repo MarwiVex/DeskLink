@@ -499,16 +499,13 @@ void PeerManager::on_discovered_peer(const DiscoveredPeer& dp) {
         }
         const uint64_t now = qpc_now_us();
         sess->last_seen_us.store(now, std::memory_order_relaxed);
-        if (sess->first_discovered_us == 0) {
-            sess->first_discovered_us = now;
-        }
 
+        // Deterministic dialer: ONLY the peer with the lower id opens the TCP control connection.
+        // (A second dialer on the other side causes simultaneous-open collisions that close each
+        // other's sockets in a reconnect loop.)
         const bool is_lower_id = (cfg.local_peer_id < dp.peer_id);
-        const bool fallback_dial_due = (!is_lower_id) && (now - sess->first_discovered_us > 5'000'000ULL);
-        const uint64_t cooldown_us = is_lower_id ? 2'000'000ULL : 5'000'000ULL;
-
-        if (sess->info.state == PeerConnectionState::Disconnected && (is_lower_id || fallback_dial_due)) {
-            if (now - sess->last_connect_attempt_us > cooldown_us) {
+        if (sess->info.state == PeerConnectionState::Disconnected && is_lower_id) {
+            if (now - sess->last_connect_attempt_us > 3'000'000ULL) {
                 sess->last_connect_attempt_us = now;
                 sess->info.state = PeerConnectionState::Handshaking;
                 need_connect = true;
@@ -549,6 +546,11 @@ void PeerManager::on_discovered_peer(const DiscoveredPeer& dp) {
                 }
             }
             handle_control_connection(s, canonical_ip, true, port);
+            // Handshake aborted early (auth failure, timeout...): do not stay stuck in Handshaking
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            if (sess->info.state == PeerConnectionState::Handshaking) {
+                sess->info.state = PeerConnectionState::Disconnected;
+            }
         });
     }
 }
@@ -834,6 +836,24 @@ void PeerManager::handle_control_connection(uintptr_t sock, const std::string& r
     // Persist TOFU trust ONLY AFTER mutual acceptance without key mismatch
     if (should_trust_new_peer) {
         identity_store_->trust_peer(remote_hello.peer_id, remote_hello.hostname, remote_hello.identity_public_blob);
+    }
+
+    // Duplicate / simultaneous-open resolution: the connection dialed by the LOWER peer id is canonical.
+    // A non-canonical duplicate must never tear down a live canonical session (and never re-key it).
+    {
+        const bool new_is_canonical = outbound
+            ? (cfg_copy.local_peer_id < remote_hello.peer_id)
+            : (remote_hello.peer_id < cfg_copy.local_peer_id);
+        bool has_live_session = false;
+        {
+            std::lock_guard<std::mutex> sl(sess->ctrl_sock_mutex);
+            has_live_session = (sess->ctrl_sock != ~uintptr_t(0));
+        }
+        if (has_live_session && !new_is_canonical) {
+            log_info("PeerManager: ignoring duplicate non-canonical connection with " + remote_hello.hostname);
+            close_and_exit();
+            return;
+        }
     }
 
     const std::string id_salt = build_identity_salt(
