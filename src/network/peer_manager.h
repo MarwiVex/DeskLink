@@ -63,6 +63,7 @@ public:
     void record_fec_recovery(const PeerId& peer_id);
     void update_audio_metrics(const PeerId& peer_id, double jitter_depth_ms, double e2e_latency_ms);
     bool get_peer_telemetry(const PeerId& peer_id, double& out_rtt_ms, double& out_loss_pct) const;
+    bool is_peer_connected(const PeerId& peer_id) const;
 
     std::vector<PeerRuntimeInfo> peers() const;
     std::vector<float> peer_rtt_history(const PeerId& id) const;

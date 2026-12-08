@@ -189,6 +189,14 @@ void UiWindow::render_tab_topology() {
             app_.save_config();
         }
         if (state_.selected_peer != cfg.network.local_peer_id) {
+            bool sel_online = false;
+            for (const auto& p : peers) {
+                if (p.id == state_.selected_peer && p.state == PeerConnectionState::Connected) {
+                    sel_online = true;
+                    break;
+                }
+            }
+            ImGui::BeginDisabled(!sel_online);
             ImGui::SameLine();
             if (ImGui::Button(tr_id("topo.switch_focus", "topo_switch_focus").c_str())) {
                 app_.switch_focus_to_peer(state_.selected_peer);
@@ -202,19 +210,13 @@ void UiWindow::render_tab_topology() {
                 app_.trigger_remote_action(state_.selected_peer, SystemActionType::Sleep);
             }
             ImGui::SameLine();
-            if (ImGui::Button(tr_id("topo.wol", "topo_wol").c_str())) {
-                app_.trigger_wake_on_lan(state_.selected_peer);
-            }
-            ImGui::SameLine();
             if (ImGui::Button(tr_id("topo.sas", "topo_sas").c_str())) {
                 app_.trigger_remote_action(state_.selected_peer, SystemActionType::SendSAS);
             }
-            bool sel_online = false;
-            for (const auto& p : peers) {
-                if (p.id == state_.selected_peer && p.state == PeerConnectionState::Connected) {
-                    sel_online = true;
-                    break;
-                }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button(tr_id("topo.wol", "topo_wol").c_str())) {
+                app_.trigger_wake_on_lan(state_.selected_peer);
             }
             if (!sel_online) {
                 ImGui::SameLine();

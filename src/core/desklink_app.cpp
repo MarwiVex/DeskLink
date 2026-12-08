@@ -351,6 +351,14 @@ void DeskLinkApp::switch_focus_to_peer(const PeerId& peer_id,
         return;
     }
 
+    if (!peers_.is_peer_connected(peer_id)) {
+        log_warn("Refusing focus switch to disconnected peer " + peer_id);
+        if (input_hook_.is_remote_capture()) {
+            return_focus_local();
+        }
+        return;
+    }
+
     PeerId prev_peer;
     {
         std::lock_guard<std::mutex> fl(focus_mutex_);
@@ -549,6 +557,10 @@ void DeskLinkApp::handle_local_mouse_raw(int32_t dx, int32_t dy, uint64_t ts_us)
 
     const PeerId cur = active_focus_peer();
     if (cur.empty() || cur == local_id) return;
+    if (!peers_.is_peer_connected(cur)) {
+        return_focus_local();
+        return;
+    }
 
     const bool gaming = is_gaming_mode();
     float scale = topology_.peer_sensitivity(cur);
@@ -665,6 +677,10 @@ void DeskLinkApp::handle_local_touchpad_gesture(TouchpadGestureType gesture) {
     }
     const PeerId cur = active_focus_peer();
     if (cur.empty() || cur == local_id) return;
+    if (!peers_.is_peer_connected(cur)) {
+        return_focus_local();
+        return;
+    }
     TouchpadGestureMsg msg{gesture};
     peers_.send_control(cur, serialize(msg));
 }

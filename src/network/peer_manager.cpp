@@ -137,6 +137,7 @@ struct PeerManager::PeerSession {
     uint32_t qwave_flow_id = 0;
 
     PeerTelemetry telemetry;
+    uint64_t first_discovered_us = 0;
     uint64_t last_connect_attempt_us = 0;
     std::atomic<uint64_t> last_seen_us{0};
     uint32_t next_ping_id = 1;
@@ -496,11 +497,18 @@ void PeerManager::on_discovered_peer(const DiscoveredPeer& dp) {
         if (!dp.monitors.empty()) {
             sess->info.monitors = dp.monitors;
         }
-        sess->last_seen_us.store(qpc_now_us(), std::memory_order_relaxed);
+        const uint64_t now = qpc_now_us();
+        sess->last_seen_us.store(now, std::memory_order_relaxed);
+        if (sess->first_discovered_us == 0) {
+            sess->first_discovered_us = now;
+        }
 
-        if (sess->info.state == PeerConnectionState::Disconnected && cfg.local_peer_id < dp.peer_id) {
-            const uint64_t now = qpc_now_us();
-            if (now - sess->last_connect_attempt_us > 2'000'000ULL) {
+        const bool is_lower_id = (cfg.local_peer_id < dp.peer_id);
+        const bool fallback_dial_due = (!is_lower_id) && (now - sess->first_discovered_us > 5'000'000ULL);
+        const uint64_t cooldown_us = is_lower_id ? 2'000'000ULL : 5'000'000ULL;
+
+        if (sess->info.state == PeerConnectionState::Disconnected && (is_lower_id || fallback_dial_due)) {
+            if (now - sess->last_connect_attempt_us > cooldown_us) {
                 sess->last_connect_attempt_us = now;
                 sess->info.state = PeerConnectionState::Handshaking;
                 need_connect = true;
@@ -518,8 +526,12 @@ void PeerManager::on_discovered_peer(const DiscoveredPeer& dp) {
     }
 
     if (need_connect) {
-        spawn_worker([this, ip = dp.ip, port = dp.realtime_port]() {
+        spawn_worker([this, sess, ip = dp.ip, port = dp.realtime_port]() {
             connect_manual_peer(ip, port);
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            if (sess->info.state == PeerConnectionState::Handshaking) {
+                sess->info.state = PeerConnectionState::Disconnected;
+            }
         });
     }
 }
@@ -1547,6 +1559,12 @@ bool PeerManager::get_peer_telemetry(const PeerId& peer_id, double& out_rtt_ms, 
     out_rtt_ms = snap.rtt_ms;
     out_loss_pct = snap.packet_loss_pct;
     return true;
+}
+
+bool PeerManager::is_peer_connected(const PeerId& peer_id) const {
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    auto it = sessions_.find(peer_id);
+    return it != sessions_.end() && it->second->info.state == PeerConnectionState::Connected;
 }
 
 std::vector<PeerRuntimeInfo> PeerManager::peers() const {

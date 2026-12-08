@@ -289,8 +289,9 @@ bool InputHook::check_hotkey_match(uint16_t vk, bool down, bool& out_consume) {
             return true;
         }
     }
-    // Failsafe return to local: Ctrl+Alt+Home (never triggered by AltGr)
-    if (!altgr && mods == (MOD_CONTROL | MOD_ALT) && vk == VK_HOME) {
+    // Failsafe return to local: Ctrl+Alt+Home (always) or Ctrl+Alt+Esc (while remote capture is active)
+    if (!altgr && mods == (MOD_CONTROL | MOD_ALT) &&
+        (vk == VK_HOME || (vk == VK_ESCAPE && remote_capture_.load(std::memory_order_acquire)))) {
         emit_hotkey(HotkeyActionKind::PeerSwitch, -1);
         return true;
     }
