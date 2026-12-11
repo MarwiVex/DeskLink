@@ -20,10 +20,11 @@ public:
     void stop();
 
     void show_halo(int32_t x, int32_t y);
-    void begin_cursor_capture();
+    void begin_cursor_capture(int32_t park_x = 0, int32_t park_y = 0, bool has_park_pos = false);
     void end_cursor_capture(int32_t restore_x, int32_t restore_y, bool restore_pos = true);
     // Synchronously places the real cursor (call AFTER the input hook stopped swallowing moves)
     void place_cursor(int32_t x, int32_t y);
+    void park_position(int32_t& out_x, int32_t& out_y) const;
     void park_cursor_offscreen();
 
 private:
@@ -32,6 +33,7 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> capture_active_{false};
+    std::atomic<bool> has_custom_park_{false};
     std::atomic<bool> ready_ok_{false};
     std::atomic<int32_t> restore_x_{0};
     std::atomic<int32_t> restore_y_{0};

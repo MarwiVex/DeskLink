@@ -24,6 +24,26 @@ namespace desklink {
 
 namespace fs = std::filesystem;
 
+namespace {
+const MonitorRect* find_nearest_monitor(const std::vector<MonitorRect>& monitors, int32_t x, int32_t y) {
+    if (monitors.empty()) return nullptr;
+    const MonitorRect* best = &monitors[0];
+    int64_t best_d2 = std::numeric_limits<int64_t>::max();
+    for (const auto& m : monitors) {
+        const int32_t cx = std::clamp(x, m.x, m.x + m.width - 1);
+        const int32_t cy = std::clamp(y, m.y, m.y + m.height - 1);
+        const int64_t dx = x - cx;
+        const int64_t dy = y - cy;
+        const int64_t d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = &m;
+        }
+    }
+    return best;
+}
+} // namespace
+
 DeskLinkApp::~DeskLinkApp() {
     stop();
 }
@@ -376,6 +396,9 @@ void DeskLinkApp::switch_focus_to_peer(const PeerId& peer_id,
     }
 
     PeerId prev_peer;
+    int32_t park_src_x = 0;
+    int32_t park_src_y = 0;
+    bool has_park_src = false;
     {
         std::lock_guard<std::mutex> fl(focus_mutex_);
         prev_peer = active_peer_;
@@ -388,6 +411,9 @@ void DeskLinkApp::switch_focus_to_peer(const PeerId& peer_id,
                 has_pre_capture_ = true;
             }
         }
+        has_park_src = has_pre_capture_;
+        park_src_x = pre_capture_x_;
+        park_src_y = pre_capture_y_;
         active_peer_ = peer_id;
         if (!has_entry_coords) {
             if (auto lay = topology_.get_peer_layout(peer_id); lay && !lay->monitors.empty()) {
@@ -429,7 +455,24 @@ void DeskLinkApp::switch_focus_to_peer(const PeerId& peer_id,
     }
 
     if (!headless_) {
-        overlay_.begin_cursor_capture();
+        int32_t park_x = 0;
+        int32_t park_y = 0;
+        bool has_park = false;
+        if (has_park_src) {
+            if (auto lay = topology_.get_peer_layout(local_id); lay) {
+                if (const MonitorRect* best = find_nearest_monitor(lay->monitors, park_src_x, park_src_y)) {
+                    if (best->width > 120 && best->height > 120) {
+                        park_x = std::clamp(park_src_x, best->x + 48, best->x + best->width - 49);
+                        park_y = std::clamp(park_src_y, best->y + 48, best->y + best->height - 49);
+                    } else {
+                        park_x = best->x + best->width / 2;
+                        park_y = best->y + best->height / 2;
+                    }
+                    has_park = true;
+                }
+            }
+        }
+        overlay_.begin_cursor_capture(park_x, park_y, has_park);
     }
     input_hook_.set_remote_capture(true, entry_x, entry_y);
     audio_.set_focused_peer(peer_id);
@@ -461,35 +504,27 @@ void DeskLinkApp::return_focus_local(int32_t restore_x, int32_t restore_y, bool 
     }
 
     if (restore_pos) {
-        if (auto lay = topology_.get_peer_layout(local_id); lay && !lay->monitors.empty()) {
-            const MonitorRect* best = &lay->monitors[0];
-            int64_t best_d2 = std::numeric_limits<int64_t>::max();
-            for (const auto& m : lay->monitors) {
-                const int32_t cx = std::clamp(restore_x, m.x, m.x + m.width - 1);
-                const int32_t cy = std::clamp(restore_y, m.y, m.y + m.height - 1);
-                const int64_t dx = restore_x - cx;
-                const int64_t dy = restore_y - cy;
-                const int64_t d2 = dx * dx + dy * dy;
-                if (d2 < best_d2) {
-                    best_d2 = d2;
-                    best = &m;
+        if (auto lay = topology_.get_peer_layout(local_id); lay) {
+            if (const MonitorRect* best = find_nearest_monitor(lay->monitors, restore_x, restore_y)) {
+                if (best->width > 20 && best->height > 20) {
+                    restore_x = std::clamp(restore_x, best->x + 6, best->x + best->width - 7);
+                    restore_y = std::clamp(restore_y, best->y + 6, best->y + best->height - 7);
                 }
-            }
-            if (best->width > 20 && best->height > 20) {
-                restore_x = std::clamp(restore_x, best->x + 6, best->x + best->width - 7);
-                restore_y = std::clamp(restore_y, best->y + 6, best->y + best->height - 7);
             }
         }
     }
 
     topology_.reset_edge_accumulator();
-    // 1) release clip/hide the capture window (no cursor move yet)
+    int32_t park_x = 0;
+    int32_t park_y = 0;
     if (!headless_) {
+        overlay_.park_position(park_x, park_y);
+        // 1) Release ClipCursor & hide capture window while hook STILL swallows physical input
         overlay_.end_cursor_capture(restore_x, restore_y, false);
     }
-    // 2) stop swallowing physical input
-    input_hook_.set_remote_capture(false, 0, 0);
-    // 3) now place the cursor synchronously: nothing can swallow it and no async delay at the park center
+    // 2) Synchronously place cursor while capture active, drain hook thread, then release capture + guard stale RIT
+    input_hook_.end_remote_capture_at(restore_x, restore_y, park_x, park_y, !headless_ && restore_pos);
+    // 3) Arm safety-net verifier on the overlay thread
     if (!headless_ && restore_pos) {
         overlay_.place_cursor(restore_x, restore_y);
     }

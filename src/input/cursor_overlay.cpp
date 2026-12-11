@@ -115,11 +115,21 @@ void CursorOverlay::show_halo(int32_t x, int32_t y) {
     }
 }
 
-void CursorOverlay::begin_cursor_capture() {
+void CursorOverlay::begin_cursor_capture(int32_t park_x, int32_t park_y, bool has_park_pos) {
+    has_custom_park_.store(has_park_pos, std::memory_order_release);
+    if (has_park_pos) {
+        park_x_.store(park_x, std::memory_order_release);
+        park_y_.store(park_y, std::memory_order_release);
+    }
     capture_active_.store(true, std::memory_order_release);
     if (capture_hwnd_) {
         PostMessageW(static_cast<HWND>(capture_hwnd_), WM_CAPTURE_BEGIN, 0, 0);
     }
+}
+
+void CursorOverlay::park_position(int32_t& out_x, int32_t& out_y) const {
+    out_x = park_x_.load(std::memory_order_acquire);
+    out_y = park_y_.load(std::memory_order_acquire);
 }
 
 void CursorOverlay::end_cursor_capture(int32_t restore_x, int32_t restore_y, bool restore_pos) {
@@ -169,10 +179,17 @@ LRESULT CALLBACK CursorOverlay::capture_wnd_proc(void* hwnd_ptr, unsigned int ms
         if (!self || !self->capture_active_.load(std::memory_order_acquire)) {
             return 0;
         }
-        const int cx = GetSystemMetrics(SM_CXSCREEN) / 2;
-        const int cy = GetSystemMetrics(SM_CYSCREEN) / 2;
-        self->park_x_.store(cx, std::memory_order_release);
-        self->park_y_.store(cy, std::memory_order_release);
+        int cx = 0;
+        int cy = 0;
+        if (self->has_custom_park_.load(std::memory_order_acquire)) {
+            cx = self->park_x_.load(std::memory_order_acquire);
+            cy = self->park_y_.load(std::memory_order_acquire);
+        } else {
+            cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+            cy = GetSystemMetrics(SM_CYSCREEN) / 2;
+            self->park_x_.store(cx, std::memory_order_release);
+            self->park_y_.store(cy, std::memory_order_release);
+        }
         KillTimer(hwnd, kVerifyTimerId);
         SetWindowPos(hwnd, HWND_TOPMOST, cx, cy, 1, 1, SWP_SHOWWINDOW | SWP_NOACTIVATE);
         SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA); // 1/255 alpha so Windows honors WM_SETCURSOR cleanly
@@ -192,7 +209,7 @@ LRESULT CALLBACK CursorOverlay::capture_wnd_proc(void* hwnd_ptr, unsigned int ms
             const int ry = self->restore_y_.load(std::memory_order_acquire);
             move_cursor_injected(rx, ry);
             self->verify_ticks_.store(5, std::memory_order_release);
-            SetTimer(hwnd, kVerifyTimerId, 30, nullptr);
+            SetTimer(hwnd, kVerifyTimerId, 20, nullptr);
         }
         return 0;
     }
@@ -200,28 +217,31 @@ LRESULT CALLBACK CursorOverlay::capture_wnd_proc(void* hwnd_ptr, unsigned int ms
     if (msg == WM_ARM_VERIFY) {
         if (self) {
             self->verify_ticks_.store(5, std::memory_order_release);
-            SetTimer(hwnd, kVerifyTimerId, 30, nullptr);
+            SetTimer(hwnd, kVerifyTimerId, 20, nullptr);
         }
         return 0;
     }
 
     if (msg == WM_TIMER && wparam == kVerifyTimerId) {
-        if (!self || self->capture_active_.load(std::memory_order_acquire) ||
-            self->verify_ticks_.fetch_sub(1, std::memory_order_acq_rel) <= 1) {
+        if (!self || self->capture_active_.load(std::memory_order_acquire)) {
             KillTimer(hwnd, kVerifyTimerId);
             return 0;
+        }
+        const int remaining = self->verify_ticks_.fetch_sub(1, std::memory_order_acq_rel);
+        if (remaining <= 1) {
+            KillTimer(hwnd, kVerifyTimerId);
         }
         POINT pt{};
         if (GetCursorPos(&pt)) {
             const int px = self->park_x_.load(std::memory_order_acquire);
             const int py = self->park_y_.load(std::memory_order_acquire);
-            if (std::abs(pt.x - px) <= 2 && std::abs(pt.y - py) <= 2) {
+            const int tol = (remaining >= 4) ? 48 : 8;
+            if (std::abs(pt.x - px) <= tol && std::abs(pt.y - py) <= tol) {
                 const int rx = self->restore_x_.load(std::memory_order_acquire);
                 const int ry = self->restore_y_.load(std::memory_order_acquire);
-                if (std::abs(rx - px) > 8 || std::abs(ry - py) > 8) {
+                if (std::abs(rx - px) > 120 || std::abs(ry - py) > 120) {
                     log_warn("CursorOverlay: cursor stuck at park center after restore; re-applying position");
                     SetCursorPos(rx, ry);
-                    move_cursor_injected(rx, ry);
                 }
             }
         }

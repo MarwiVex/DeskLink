@@ -139,9 +139,46 @@ void InputHook::update_settings(const InputSettings& settings) {
 }
 
 void InputHook::set_remote_capture(bool active, int32_t /*anchor_x*/, int32_t /*anchor_y*/) {
+    if (active) {
+        restore_guard_active_.store(false, std::memory_order_release);
+    }
     reset_ll_tracking_.store(true, std::memory_order_release);
     reset_raw_tracking_.store(true, std::memory_order_release);
     remote_capture_.store(active, std::memory_order_release);
+}
+
+void InputHook::end_remote_capture_at(int32_t restore_x,
+                                      int32_t restore_y,
+                                      int32_t park_x,
+                                      int32_t park_y,
+                                      bool restore_pos) {
+    if (restore_pos) {
+        restore_target_x_.store(restore_x, std::memory_order_release);
+        restore_target_y_.store(restore_y, std::memory_order_release);
+        restore_park_x_.store(park_x, std::memory_order_release);
+        restore_park_y_.store(park_y, std::memory_order_release);
+        restore_good_events_.store(0, std::memory_order_release);
+        restore_guard_until_us_.store(qpc_now_us() + 100'000ULL, std::memory_order_release);
+        restore_guard_active_.store(true, std::memory_order_release);
+        // Move synchronously while remote_capture_ is STILL true so ll_mouse_proc swallows concurrent RIT moves
+        SetCursorPos(restore_x, restore_y);
+    } else {
+        restore_guard_active_.store(false, std::memory_order_release);
+    }
+
+    HWND rhw = static_cast<HWND>(raw_hwnd_.load(std::memory_order_acquire));
+    if (rhw && GetCurrentThreadId() != hook_thread_id_) {
+        DWORD_PTR dummy = 0;
+        SendMessageTimeoutW(rhw, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 15, &dummy);
+    }
+
+    reset_ll_tracking_.store(true, std::memory_order_release);
+    reset_raw_tracking_.store(true, std::memory_order_release);
+    remote_capture_.store(false, std::memory_order_release);
+
+    if (restore_pos) {
+        SetCursorPos(restore_x, restore_y);
+    }
 }
 
 void InputHook::start_hotkey_capture(HotkeyCaptureCallback cb) {
@@ -344,6 +381,32 @@ LRESULT CALLBACK InputHook::ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam
     case WM_MOUSEMOVE: {
         if (capturing) {
             return 1; // Unclamped WM_INPUT Raw Input provides remote deltas
+        }
+        if (self->restore_guard_active_.load(std::memory_order_acquire)) {
+            if (ts > self->restore_guard_until_us_.load(std::memory_order_acquire)) {
+                self->restore_guard_active_.store(false, std::memory_order_release);
+            } else {
+                const int32_t tx = self->restore_target_x_.load(std::memory_order_acquire);
+                const int32_t ty = self->restore_target_y_.load(std::memory_order_acquire);
+                const int32_t px = self->restore_park_x_.load(std::memory_order_acquire);
+                const int32_t py = self->restore_park_y_.load(std::memory_order_acquire);
+                const bool target_far_from_park =
+                    (std::abs(tx - px) > 100 || std::abs(ty - py) > 100);
+                const bool pt_near_park =
+                    (std::abs(ms->pt.x - px) <= 220 && std::abs(ms->pt.y - py) <= 220);
+                const bool pt_far_from_target =
+                    (std::abs(ms->pt.x - tx) > 100 || std::abs(ms->pt.y - ty) > 100);
+                if (target_far_from_park && pt_near_park && pt_far_from_target) {
+                    // Stale in-flight RIT WM_MOUSEMOVE computed from the old park center: swallow & re-pin
+                    SetCursorPos(tx, ty);
+                    return 1;
+                }
+                if (!pt_far_from_target) {
+                    if (self->restore_good_events_.fetch_add(1, std::memory_order_acq_rel) + 1 >= 2) {
+                        self->restore_guard_active_.store(false, std::memory_order_release);
+                    }
+                }
+            }
         }
         ev.kind = CapturedEventKind::MouseMoveLL;
         ev.x = ms->pt.x;
@@ -680,6 +743,7 @@ void InputHook::hook_thread_proc() {
     RegisterClassExW(&wc);
 
     HWND raw_hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    raw_hwnd_.store(raw_hwnd, std::memory_order_release);
     if (raw_hwnd) {
         RAWINPUTDEVICE rids[2]{};
         // Mouse Raw Input
@@ -718,6 +782,7 @@ void InputHook::hook_thread_proc() {
         }
     }
 
+    raw_hwnd_.store(nullptr, std::memory_order_release);
     if (mouse_hook) UnhookWindowsHookEx(mouse_hook);
     if (key_hook) UnhookWindowsHookEx(key_hook);
     if (raw_hwnd) DestroyWindow(raw_hwnd);

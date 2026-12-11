@@ -92,6 +92,7 @@ public:
 
     void update_settings(const InputSettings& settings);
     void set_remote_capture(bool active, int32_t anchor_x, int32_t anchor_y);
+    void end_remote_capture_at(int32_t restore_x, int32_t restore_y, int32_t park_x, int32_t park_y, bool restore_pos);
     bool is_remote_capture() const { return remote_capture_.load(std::memory_order_acquire); }
 
     void start_hotkey_capture(HotkeyCaptureCallback cb);
@@ -125,6 +126,14 @@ private:
     std::atomic<bool> remote_capture_{false};
     std::atomic<bool> reset_ll_tracking_{false};
     std::atomic<bool> reset_raw_tracking_{false};
+    std::atomic<bool> restore_guard_active_{false};
+    std::atomic<uint64_t> restore_guard_until_us_{0};
+    std::atomic<int32_t> restore_target_x_{0};
+    std::atomic<int32_t> restore_target_y_{0};
+    std::atomic<int32_t> restore_park_x_{0};
+    std::atomic<int32_t> restore_park_y_{0};
+    std::atomic<int> restore_good_events_{0};
+    std::atomic<void*> raw_hwnd_{nullptr};
 
     std::atomic<bool> l_ctrl_{false};
     std::atomic<bool> r_ctrl_{false};

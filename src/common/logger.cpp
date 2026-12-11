@@ -105,7 +105,7 @@ void Logger::log(LogLevel lvl, const std::string& msg) {
             file_stream_.write(line.data(), static_cast<std::streamsize>(line.size()));
             file_bytes_ += line.size();
             ++flush_counter_;
-            if (lvl >= LogLevel::Warn || (flush_counter_ & 15u) == 0u) {
+            if (lvl >= LogLevel::Info || (flush_counter_ & 15u) == 0u) {
                 file_stream_.flush();
             }
             constexpr size_t kMaxLogBytes = 32u * 1024u * 1024u;
