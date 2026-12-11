@@ -476,10 +476,16 @@ void DeskLinkApp::return_focus_local(int32_t restore_x, int32_t restore_y, bool 
     }
 
     topology_.reset_edge_accumulator();
+    // 1) release clip/hide the capture window (no cursor move yet)
     if (!headless_) {
-        overlay_.end_cursor_capture(restore_x, restore_y, restore_pos);
+        overlay_.end_cursor_capture(restore_x, restore_y, false);
     }
+    // 2) stop swallowing physical input
     input_hook_.set_remote_capture(false, 0, 0);
+    // 3) now place the cursor synchronously: nothing can swallow it and no async delay at the park center
+    if (!headless_ && restore_pos) {
+        overlay_.place_cursor(restore_x, restore_y);
+    }
     if (!prev_peer.empty() && prev_peer != local_id) {
         FocusLeaveMsg leave;
         leave.hide_cursor = hide_cur;

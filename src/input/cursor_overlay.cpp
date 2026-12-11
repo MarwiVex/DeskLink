@@ -26,6 +26,7 @@ constexpr UINT WM_SHOW_HALO = WM_APP + 42;
 constexpr UINT WM_CAPTURE_BEGIN = WM_APP + 43;
 constexpr UINT WM_CAPTURE_END = WM_APP + 44;
 constexpr UINT WM_PARK_CORNER = WM_APP + 45;
+constexpr UINT WM_ARM_VERIFY = WM_APP + 46;
 constexpr UINT_PTR kVerifyTimerId = 77;
 constexpr int kBaseHaloSize = 96;
 
@@ -136,6 +137,17 @@ void CursorOverlay::end_cursor_capture(int32_t restore_x, int32_t restore_y, boo
     }
 }
 
+void CursorOverlay::place_cursor(int32_t x, int32_t y) {
+    restore_x_.store(x, std::memory_order_release);
+    restore_y_.store(y, std::memory_order_release);
+    // Synchronous: with the hook no longer capturing, nothing can swallow this move.
+    SetCursorPos(x, y);
+    if (capture_hwnd_) {
+        // Arm the safety-net verifier on the overlay thread
+        PostMessageW(static_cast<HWND>(capture_hwnd_), WM_ARM_VERIFY, 0, 0);
+    }
+}
+
 void CursorOverlay::park_cursor_offscreen() {
     if (capture_hwnd_) {
         PostMessageW(static_cast<HWND>(capture_hwnd_), WM_PARK_CORNER, 0, 0);
@@ -175,11 +187,18 @@ LRESULT CALLBACK CursorOverlay::capture_wnd_proc(void* hwnd_ptr, unsigned int ms
         ClipCursor(nullptr);
         ShowWindow(hwnd, SW_HIDE);
         if (wparam != 0 && self) {
+            // Legacy path (restore requested through END): async tagged move + verifier
             const int rx = self->restore_x_.load(std::memory_order_acquire);
             const int ry = self->restore_y_.load(std::memory_order_acquire);
-            // Use SendInput with kInjectedInputTag so ll_mouse_proc never swallows or re-triggers crossing
             move_cursor_injected(rx, ry);
-            // Safety net: if the cursor is still sitting at the park position shortly after, re-apply it.
+            self->verify_ticks_.store(5, std::memory_order_release);
+            SetTimer(hwnd, kVerifyTimerId, 30, nullptr);
+        }
+        return 0;
+    }
+
+    if (msg == WM_ARM_VERIFY) {
+        if (self) {
             self->verify_ticks_.store(5, std::memory_order_release);
             SetTimer(hwnd, kVerifyTimerId, 30, nullptr);
         }
