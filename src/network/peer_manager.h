@@ -46,7 +46,7 @@ public:
     void stop();
 
     // Rebinds UDP/TCP sockets and resets manual peer backoff (used on WM_POWERBROADCAST / IP change)
-    void reset_network();
+    void reset_network(bool drop_active_sessions = true);
 
     void update_local_monitors(const std::vector<MonitorRect>& monitors);
     void update_settings(const NetworkSettings& settings);
@@ -95,7 +95,7 @@ private:
     void on_discovered_peer(const DiscoveredPeer& dp);
     void on_mdns_peer(const MdnsPeerRecord& rec);
     void notify_state(const std::shared_ptr<PeerSession>& sess);
-    void connect_bulk_outbound(std::shared_ptr<PeerSession> sess);
+    void connect_bulk_outbound(std::shared_ptr<PeerSession> sess, std::string target_ip = {});
 
     NetworkSettings settings_;
     std::vector<MonitorRect> local_monitors_;

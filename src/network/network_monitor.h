@@ -17,7 +17,7 @@ struct SystemEventCallbacks {
  * Monitors Windows system events:
  * - WM_POWERBROADCAST (Sleep / Resume)
  * - WM_DISPLAYCHANGE / WM_DPICHANGED (Hotplug monitors or DPI change)
- * - NotifyIpInterfaceChange (Wi-Fi / Ethernet IP or adapter changes)
+ * - NotifyUnicastIpAddressChange (Wi-Fi / Ethernet IP address add/remove)
  */
 class SystemEventMonitor {
 public:

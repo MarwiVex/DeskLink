@@ -91,7 +91,20 @@ int main() {
     const auto cp_bytes = serialize(cp);
     ClipboardPayloadMsg cp_out;
     CHECK(deserialize(cp_bytes.data(), cp_bytes.size(), cp_out));
-    CHECK(cp_out.format == ClipboardFormatType::PngImage && cp_out.data == cp.data);
+    CHECK(cp_out.format == ClipboardFormatType::PngImage && cp_out.data == cp.data && cp_out.plain_text_utf8.empty());
+
+    ClipboardPayloadMsg cp_html;
+    cp_html.hash_prefix = 0xBEEF;
+    cp_html.format = ClipboardFormatType::Html;
+    const std::string html_str = "<b>Hola mundo</b>";
+    cp_html.data.assign(html_str.begin(), html_str.end());
+    cp_html.plain_text_utf8 = "Hola mundo";
+    const auto cp_html_bytes = serialize(cp_html);
+    ClipboardPayloadMsg cp_html_out;
+    CHECK(deserialize(cp_html_bytes.data(), cp_html_bytes.size(), cp_html_out));
+    CHECK(cp_html_out.format == ClipboardFormatType::Html);
+    CHECK(cp_html_out.data == cp_html.data);
+    CHECK(cp_html_out.plain_text_utf8 == "Hola mundo");
 
     // 5. KeyEventMsg Unicode (VK_PACKET), trailing bytes, and invalid enum rejection
     KeyEventMsg ke_uni{0xE7 /* VK_PACKET */, 0, true, false, 0x00F1 /* 'ñ' */};

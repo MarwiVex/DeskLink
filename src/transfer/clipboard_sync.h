@@ -34,6 +34,7 @@ public:
 
     void apply_remote_clipboard(const ClipboardPayloadMsg& msg);
     void set_local_file_drop(const std::vector<std::string>& file_paths);
+    void reset_dedup_state();
 
 private:
     void thread_proc();
@@ -51,6 +52,7 @@ private:
     uint64_t last_hash_ = 0;
     uint64_t last_applied_hash_ = 0;
     uint64_t suppress_until_us_ = 0;
+    uint64_t last_local_send_us_ = 0;
 
     std::mutex queue_mutex_;
     std::deque<ClipboardPayloadMsg> pending_remote_;

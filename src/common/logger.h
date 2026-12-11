@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deque>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -40,6 +41,9 @@ private:
     LogLevel min_level_ = LogLevel::Info;
     bool console_enabled_ = false;
     std::string file_path_;
+    std::ofstream file_stream_;
+    size_t file_bytes_ = 0;
+    uint32_t flush_counter_ = 0;
     std::deque<LogEntry> ring_;
     static constexpr size_t kMaxEntries = 1000;
 };

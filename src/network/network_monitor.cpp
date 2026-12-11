@@ -32,9 +32,9 @@ bool SystemEventMonitor::start(SystemEventCallbacks callbacks) {
     HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     ready_event_ = ev;
 
-    NotifyIpInterfaceChange(AF_UNSPEC,
-                            reinterpret_cast<PIPINTERFACE_CHANGE_CALLBACK>(ip_change_callback),
-                            this, FALSE, &ip_notify_handle_);
+    NotifyUnicastIpAddressChange(AF_UNSPEC,
+                                 reinterpret_cast<PUNICAST_IPADDRESS_CHANGE_CALLBACK>(ip_change_callback),
+                                 this, FALSE, &ip_notify_handle_);
 
     worker_ = std::thread(&SystemEventMonitor::thread_proc, this);
     if (ev != nullptr) {
@@ -63,7 +63,25 @@ void SystemEventMonitor::stop() {
     if (instance_ == this) instance_ = nullptr;
 }
 
-void __stdcall SystemEventMonitor::ip_change_callback(void* ctx, void* /*row*/, int /*notification_type*/) {
+void __stdcall SystemEventMonitor::ip_change_callback(void* ctx, void* row, int notification_type) {
+    if (notification_type != MibAddInstance && notification_type != MibDeleteInstance) {
+        return;
+    }
+    if (row) {
+        const auto* addr_row = static_cast<const MIB_UNICASTIPADDRESS_ROW*>(row);
+        if (addr_row->Address.si_family == AF_INET) {
+            const uint32_t ip_host = ntohl(addr_row->Address.Ipv4.sin_addr.s_addr);
+            if ((ip_host & 0xFF000000u) == 0x7F000000u ||
+                (ip_host & 0xFFFF0000u) == 0xA9FE0000u) {
+                return;
+            }
+        } else if (addr_row->Address.si_family == AF_INET6) {
+            if (IN6_IS_ADDR_LOOPBACK(&addr_row->Address.Ipv6.sin6_addr) ||
+                IN6_IS_ADDR_LINKLOCAL(&addr_row->Address.Ipv6.sin6_addr)) {
+                return;
+            }
+        }
+    }
     auto* self = static_cast<SystemEventMonitor*>(ctx);
     if (self && self->running_.load(std::memory_order_acquire) && self->callbacks_.on_network_change) {
         self->callbacks_.on_network_change();

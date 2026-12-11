@@ -133,7 +133,14 @@ bool DeskLinkApp::start(const std::string& config_path, bool headless) {
                 const auto frame = serialize(msg);
                 for (const auto& p : peers_.peers()) {
                     if (p.state == PeerConnectionState::Connected) {
-                        peers_.send_bulk(p.id, frame);
+                        bool sent = peers_.send_bulk(p.id, frame);
+                        if (!sent && frame.size() <= 512 * 1024) {
+                            sent = peers_.send_control(p.id, frame);
+                        }
+                        if (!sent) {
+                            log_warn("ClipboardSync: failed to deliver payload (" +
+                                     std::to_string(frame.size()) + " B) to peer " + p.id);
+                        }
                     }
                 }
             },
@@ -176,10 +183,10 @@ bool DeskLinkApp::start(const std::string& config_path, bool headless) {
             },
             [this]() {
                 log_info("System resumed -> resetting network & reconnecting peers");
-                peers_.reset_network();
+                peers_.reset_network(true);
             },
             [this]() {
-                peers_.reset_network();
+                peers_.reset_network(false);
             },
             [this]() {
                 refresh_local_monitors();
@@ -850,6 +857,11 @@ void DeskLinkApp::on_control_msg(const PeerId& from, MsgType type, const std::ve
             else if (m.action == SystemActionType::Shutdown) shutdown_local_workstation();
             else if (m.action == SystemActionType::SendSAS) WinService::trigger_sas_via_service();
         }
+    } else if (type == MsgType::ClipboardPayload) {
+        ClipboardPayloadMsg m;
+        if (deserialize(frame.data(), frame.size(), m)) {
+            clipboard_.apply_remote_clipboard(m);
+        }
     } else if (type == MsgType::TopologyUpdate) {
         TopologyUpdateMsg m;
         if (deserialize(frame.data(), frame.size(), m)) {
@@ -911,6 +923,7 @@ void DeskLinkApp::on_bulk_msg(const PeerId& from, MsgType type, const std::vecto
 
 void DeskLinkApp::on_peer_state(const PeerId& peer_id, const PeerRuntimeInfo& info) {
     if (info.state == PeerConnectionState::Connected) {
+        clipboard_.reset_dedup_state();
         topology_.upsert_peer(peer_id, info.hostname, info.monitors);
         sync_topology_connected_peers();
         refresh_edge_strips();

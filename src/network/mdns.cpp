@@ -705,9 +705,12 @@ void MdnsService::run_loop() {
         }
         for (auto& rec : records) {
             if (rec.peer_id == local_id) continue;
-            if (rec.ip.empty()) {
-                rec.ip = sockaddr_to_ip(reinterpret_cast<const sockaddr*>(&from));
-            } else if (from.ss_family == AF_INET6 && rec.ip.find('%') == std::string::npos) {
+            // Prefer the actual packet source IP on the reachable LAN interface rather than the
+            // first A record in the DNS payload (which may be a virtual/host-only adapter IP).
+            const std::string from_ip = sockaddr_to_ip(reinterpret_cast<const sockaddr*>(&from));
+            if (!from_ip.empty()) {
+                rec.ip = from_ip;
+            } else if (from.ss_family == AF_INET6 && !rec.ip.empty() && rec.ip.find('%') == std::string::npos) {
                 const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&from);
                 in6_addr parsed6{};
                 if (inet_pton(AF_INET6, rec.ip.c_str(), &parsed6) == 1 &&

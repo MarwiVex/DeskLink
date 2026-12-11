@@ -187,6 +187,7 @@ struct ClipboardPayloadMsg {
     ClipboardFormatType format = ClipboardFormatType::TextUtf8;
     std::vector<uint8_t> data;
     std::vector<std::string> file_names;
+    std::string plain_text_utf8;
 };
 
 struct FileOfferMsg {

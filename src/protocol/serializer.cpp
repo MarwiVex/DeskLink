@@ -605,7 +605,7 @@ bool deserialize(const uint8_t* data, size_t len, DragDropNotifyMsg& out) {
 }
 
 std::vector<uint8_t> serialize(const ClipboardPayloadMsg& m) {
-    ByteWriter w(64 + m.data.size());
+    ByteWriter w(64 + m.data.size() + m.plain_text_utf8.size());
     w.write_u16(static_cast<uint16_t>(MsgType::ClipboardPayload));
     w.write_u64(m.hash_prefix);
     w.write_u8(static_cast<uint8_t>(m.format));
@@ -613,10 +613,15 @@ std::vector<uint8_t> serialize(const ClipboardPayloadMsg& m) {
     const size_t safe_cnt = m.file_names.size() > 4096 ? 4096 : m.file_names.size();
     w.write_u32(static_cast<uint32_t>(safe_cnt));
     for (size_t i = 0; i < safe_cnt; ++i) w.write_string(m.file_names[i]);
+    if (!m.plain_text_utf8.empty()) {
+        w.write_u8(1);
+        w.write_string(m.plain_text_utf8);
+    }
     return w.take();
 }
 
 bool deserialize(const uint8_t* data, size_t len, ClipboardPayloadMsg& out) {
+    out.plain_text_utf8.clear();
     bool ok = false;
     auto r = start_read(data, len, MsgType::ClipboardPayload, ok);
     if (!ok) return false;
@@ -635,6 +640,15 @@ bool deserialize(const uint8_t* data, size_t len, ClipboardPayloadMsg& out) {
     out.file_names.resize(cnt);
     for (uint32_t i = 0; i < cnt; ++i) {
         if (!r.read_string(out.file_names[i], 4096)) return false;
+    }
+    if (r.remaining() > 0) {
+        uint8_t has_plain = 0;
+        if (!r.read_u8(has_plain)) return false;
+        if (has_plain == 1) {
+            if (!r.read_string(out.plain_text_utf8, 16 * 1024 * 1024)) return false;
+        } else if (has_plain != 0) {
+            return false;
+        }
     }
     return r.remaining() == 0;
 }

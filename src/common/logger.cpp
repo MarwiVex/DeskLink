@@ -1,8 +1,14 @@
 #include "common/logger.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -52,7 +58,19 @@ LogLevel Logger::level() const {
 
 void Logger::set_file_output(const std::string& path) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (file_stream_.is_open()) {
+        file_stream_.flush();
+        file_stream_.close();
+    }
     file_path_ = path;
+    file_bytes_ = 0;
+    flush_counter_ = 0;
+    if (!file_path_.empty()) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(file_path_, ec);
+        if (!ec) file_bytes_ = static_cast<size_t>(sz);
+        file_stream_.open(file_path_, std::ios::app);
+    }
 }
 
 void Logger::set_console_output(bool enabled) {
@@ -66,19 +84,43 @@ void Logger::log(LogLevel lvl, const std::string& msg) {
         return;
     }
 
-    LogEntry entry{now_timestamp(), lvl, msg};
+    const unsigned long tid = static_cast<unsigned long>(GetCurrentThreadId());
+    const std::string formatted = "[tid=" + std::to_string(tid) + "] " + msg;
+
+    LogEntry entry{now_timestamp(), lvl, formatted};
     if (ring_.size() >= kMaxEntries) {
         ring_.pop_front();
     }
     ring_.push_back(entry);
 
     if (console_enabled_) {
-        std::fprintf(stderr, "[%s] [%s] %s\n", entry.timestamp.c_str(), level_str(lvl), msg.c_str());
+        std::fprintf(stderr, "[%s] [%s] %s\n", entry.timestamp.c_str(), level_str(lvl), formatted.c_str());
     }
     if (!file_path_.empty()) {
-        std::ofstream ofs(file_path_, std::ios::app);
-        if (ofs) {
-            ofs << '[' << entry.timestamp << "] [" << level_str(lvl) << "] " << msg << '\n';
+        if (!file_stream_.is_open()) {
+            file_stream_.open(file_path_, std::ios::app);
+        }
+        if (file_stream_) {
+            const std::string line = '[' + entry.timestamp + "] [" + level_str(lvl) + "] " + formatted + '\n';
+            file_stream_.write(line.data(), static_cast<std::streamsize>(line.size()));
+            file_bytes_ += line.size();
+            ++flush_counter_;
+            if (lvl >= LogLevel::Warn || (flush_counter_ & 15u) == 0u) {
+                file_stream_.flush();
+            }
+            constexpr size_t kMaxLogBytes = 32u * 1024u * 1024u;
+            if (file_bytes_ >= kMaxLogBytes) {
+                file_stream_.flush();
+                file_stream_.close();
+                std::error_code ec;
+                std::filesystem::rename(file_path_, file_path_ + ".prev", ec);
+                if (ec) {
+                    std::filesystem::remove(file_path_ + ".prev", ec);
+                    std::filesystem::rename(file_path_, file_path_ + ".prev", ec);
+                }
+                file_bytes_ = 0;
+                file_stream_.open(file_path_, std::ios::trunc);
+            }
         }
     }
 }

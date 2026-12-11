@@ -57,6 +57,59 @@ bool open_clipboard_retry(HWND hwnd) {
     }
     return false;
 }
+
+std::string strip_cf_html_to_plain(const std::vector<uint8_t>& data) {
+    if (data.empty()) return {};
+    const std::string raw(reinterpret_cast<const char*>(data.data()),
+                          ::strnlen(reinterpret_cast<const char*>(data.data()), data.size()));
+    if (raw.empty()) return {};
+
+    size_t start = raw.find("<!--StartFragment-->");
+    size_t end = std::string::npos;
+    if (start != std::string::npos) {
+        start += 20;
+        end = raw.find("<!--EndFragment-->", start);
+    } else {
+        start = raw.find('<');
+        if (start == std::string::npos) return {};
+    }
+    const std::string frag = (end != std::string::npos && end > start)
+        ? raw.substr(start, end - start)
+        : raw.substr(start);
+
+    std::string out;
+    out.reserve(frag.size());
+    bool in_tag = false;
+    for (size_t i = 0; i < frag.size(); ++i) {
+        const char ch = frag[i];
+        if (ch == '<') {
+            in_tag = true;
+            continue;
+        }
+        if (ch == '>') {
+            in_tag = false;
+            continue;
+        }
+        if (in_tag) continue;
+        if (ch == '&') {
+            auto match_ent = [&](const char* ent, size_t elen, const char* repl) -> bool {
+                if (i + elen <= frag.size() && frag.compare(i, elen, ent) == 0) {
+                    out += repl;
+                    i += elen - 1;
+                    return true;
+                }
+                return false;
+            };
+            if (match_ent("&amp;", 5, "&") || match_ent("&lt;", 4, "<") ||
+                match_ent("&gt;", 4, ">") || match_ent("&quot;", 6, "\"") ||
+                match_ent("&nbsp;", 6, " ")) {
+                continue;
+            }
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
 } // namespace
 
 ClipboardSync::~ClipboardSync() {
@@ -72,6 +125,7 @@ bool ClipboardSync::start(const TransferSettings& settings, ClipboardCallbacks c
         last_hash_ = 0;
         last_applied_hash_ = 0;
         suppress_until_us_ = 0;
+        last_local_send_us_ = 0;
     }
     {
         std::lock_guard<std::mutex> qlock(queue_mutex_);
@@ -124,6 +178,12 @@ void ClipboardSync::stop() {
 void ClipboardSync::update_settings(const TransferSettings& settings) {
     std::lock_guard<std::mutex> lock(mutex_);
     settings_ = clamp_transfer_settings(settings);
+}
+
+void ClipboardSync::reset_dedup_state() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_hash_ = 0;
+    last_local_send_us_ = 0;
 }
 
 LRESULT CALLBACK ClipboardSync::wnd_proc(void* hwnd_ptr, unsigned int msg, uintptr_t wparam, intptr_t lparam) {
@@ -331,31 +391,39 @@ void ClipboardSync::handle_clipboard_update() {
         }
     }
 
+    auto read_unicode_text = [&](size_t limit_bytes) -> std::string {
+        if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return {};
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (!h) return {};
+        const size_t sz = GlobalSize(h);
+        const wchar_t* wstr = static_cast<const wchar_t*>(GlobalLock(h));
+        std::string u8;
+        if (wstr) {
+            const size_t max_wchars = sz / sizeof(wchar_t);
+            const size_t wlen = ::wcsnlen(wstr, max_wchars);
+            if (wlen > 0 && sz <= limit_bytes * 4) {
+                u8 = wide_to_utf8(std::wstring(wstr, wlen));
+            }
+            GlobalUnlock(h);
+        }
+        if (u8.size() > limit_bytes) u8.clear();
+        return u8;
+    };
+
     if (!captured && s.sync_html_rtf && cf_html_ &&
         try_global_bytes(cf_html_, ClipboardFormatType::Html, true)) {
+        payload.plain_text_utf8 = read_unicode_text(max_bytes);
         captured = true;
     } else if (!captured && s.sync_html_rtf && cf_rtf_ &&
                try_global_bytes(cf_rtf_, ClipboardFormatType::Rtf, true)) {
+        payload.plain_text_utf8 = read_unicode_text(max_bytes);
         captured = true;
-    } else if (!captured && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-        HANDLE h = GetClipboardData(CF_UNICODETEXT);
-        if (h) {
-            const size_t sz = GlobalSize(h);
-            const wchar_t* wstr = static_cast<const wchar_t*>(GlobalLock(h));
-            if (wstr) {
-                const size_t max_wchars = sz / sizeof(wchar_t);
-                const size_t wlen = ::wcsnlen(wstr, max_wchars);
-                std::string u8;
-                if (wlen > 0 && sz <= max_bytes * 4) {
-                    u8 = wide_to_utf8(std::wstring(wstr, wlen));
-                }
-                GlobalUnlock(h);
-                if (!u8.empty() && u8.size() <= max_bytes) {
-                    payload.format = ClipboardFormatType::TextUtf8;
-                    payload.data.assign(u8.begin(), u8.end());
-                    captured = true;
-                }
-            }
+    } else if (!captured) {
+        std::string u8 = read_unicode_text(max_bytes);
+        if (!u8.empty()) {
+            payload.format = ClipboardFormatType::TextUtf8;
+            payload.data.assign(u8.begin(), u8.end());
+            captured = true;
         }
     }
     CloseClipboard();
@@ -366,11 +434,16 @@ void ClipboardSync::handle_clipboard_update() {
     const uint64_t now = qpc_now_us();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if ((now < suppress_until_us_ && payload.hash_prefix == last_applied_hash_) ||
-            payload.hash_prefix == last_hash_) {
+        const bool is_remote_echo =
+            (now < suppress_until_us_ && payload.hash_prefix == last_applied_hash_);
+        const bool is_dup_burst =
+            (payload.hash_prefix == last_hash_ && now >= last_local_send_us_ &&
+             (now - last_local_send_us_) < 400'000ULL);
+        if (is_remote_echo || is_dup_burst) {
             return;
         }
         last_hash_ = payload.hash_prefix;
+        last_local_send_us_ = now;
     }
 
     if (cb.on_local_clipboard_changed) {
@@ -509,8 +582,19 @@ void ClipboardSync::apply_remote_clipboard_on_thread(const ClipboardPayloadMsg& 
         set_global(CF_UNICODETEXT, ws.c_str(), (ws.size() + 1) * sizeof(wchar_t));
     } else if (msg.format == ClipboardFormatType::Html && cf_html_) {
         set_global_cstr(cf_html_, msg.data);
+        const std::string plain = !msg.plain_text_utf8.empty()
+            ? msg.plain_text_utf8
+            : strip_cf_html_to_plain(msg.data);
+        if (!plain.empty()) {
+            const std::wstring ws = utf8_to_wide(plain);
+            set_global(CF_UNICODETEXT, ws.c_str(), (ws.size() + 1) * sizeof(wchar_t));
+        }
     } else if (msg.format == ClipboardFormatType::Rtf && cf_rtf_) {
         set_global_cstr(cf_rtf_, msg.data);
+        if (!msg.plain_text_utf8.empty()) {
+            const std::wstring ws = utf8_to_wide(msg.plain_text_utf8);
+            set_global(CF_UNICODETEXT, ws.c_str(), (ws.size() + 1) * sizeof(wchar_t));
+        }
     } else if (msg.format == ClipboardFormatType::DibImage) {
         set_global(CF_DIB, msg.data.data(), msg.data.size());
     } else if (msg.format == ClipboardFormatType::PngImage) {
