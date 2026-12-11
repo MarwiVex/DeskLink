@@ -18,7 +18,11 @@ _deps/
 
 # User config & local state
 desklink_config.json
+desklink_identity.dat
+desklink_trusted_peers.json
+DeskLink_Received/
 *.log
+*.log.*
 *.bak
 
 # IDE
